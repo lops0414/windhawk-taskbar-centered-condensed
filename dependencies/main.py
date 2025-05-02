@@ -5,6 +5,14 @@ import re
 
 from art import *
 
+hooks_dir = "mod-parts/hooks/"
+
+
+def read_file(path):
+    with open(path, 'r', encoding='utf-8') as f:
+        contents = f.read()
+    return contents
+
 
 def generate_slash_block(name):
     name = text2art(name, font="starwars")
@@ -31,10 +39,16 @@ def generate_slash_block(name):
 
 
 class URLProcessor(ABC):
-    def __init__(self, url, name):
+    def __init__(self, url, name, injection_order):
         self.url = url
         self.name = name
-        self.output_folder = "modified-dependencies"
+        self.injection_order = injection_order
+
+        if os.path.exists("main.py"):
+            self.output_folder = "modified-dependencies"
+        else:
+            self.output_folder = os.path.join("dependencies", "modified-dependencies")
+
         os.makedirs(self.output_folder, exist_ok=True)
 
     @abstractmethod
@@ -49,6 +63,7 @@ class URLProcessor(ABC):
             raise Exception(f"Failed to download {self.url}")
 
     def save(self, content, filename):
+        filename = self.injection_order + "_" + filename
         filepath = os.path.join(self.output_folder, filename)
         with open(filepath, "w", encoding="utf-8") as file:
             file.write(content)
@@ -59,11 +74,10 @@ class URLProcessor(ABC):
         content = content.strip()
         content = re.sub(r"//\s+==WindhawkMod==.*?WindhawkModSettings==\s+(?=#include)", "", content, flags=re.DOTALL)
 
-        content = self.format_content(content)
-
         content = re.sub("g_settings", "g_settings_" + self.name.lower(), content, flags=re.DOTALL)
         content = re.sub(r'Wh_Log\(L\">\"\);', r'', content, flags=re.DOTALL)
         content = re.sub(r"LoadSettings\(\)", r"LoadSettings" + self.name + "()", content, flags=re.DOTALL)
+        content = re.sub(r"LoadLibrary\(L\"dwmapi.dll\"\);", "nullptr;", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"ApplySettings\(", r"ApplySettings" + self.name + "(", content, flags=re.DOTALL)
         content = re.sub(r"HookTaskbarDllSymbols\(\)", r"HookTaskbarDllSymbols" + self.name + "()", content, flags=re.DOTALL)
         content = re.sub(r"Wh_ModInit\(\)", r"Wh_ModInit" + self.name + "()", content, flags=re.DOTALL)
@@ -71,8 +85,9 @@ class URLProcessor(ABC):
         content = re.sub(r"Wh_ModBeforeUninit\(\)", r"Wh_ModBeforeUninit" + self.name + "()", content, flags=re.DOTALL)
         content = re.sub(r"Wh_ModUninit\(\)", r"Wh_ModUninit" + self.name + "()", content, flags=re.DOTALL)
         content = re.sub(r"Wh_ModSettingsChanged\(\)", r"Wh_ModSettingsChanged" + self.name + "()", content, flags=re.DOTALL)
-        content = re.sub(r"^\s+//\s.*?$", "\n", content, flags=re.DOTALL|re.MULTILINE)
+        content = re.sub(r"^\s+//\s.*?$", "\n", content, flags=re.DOTALL | re.MULTILINE)
         content = re.sub("\n+", "\n", content, flags=re.DOTALL)
+        content = self.format_content(content)
         content = generate_slash_block(self.name) + content
 
         filename = self.url.split("/")[-1] or "output.mod"
@@ -81,16 +96,37 @@ class URLProcessor(ABC):
 
 ######################################################################
 
-
 class TaskbarIconSizeMod(URLProcessor):
     def __init__(self):
         url = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/refs/heads/main/mods/taskbar-icon-size.wh.cpp"
-        super().__init__(url, "TaskbarHeight")
+        super().__init__(url, "TBIconSize", "a")
 
     def format_content(self, content):
+        content = "void ApplySettingsDebounced(int delayMs);\nvoid ApplySettingsDebounced();\nvoid ApplySettingsFromTaskbarThreadIfRequired();\n" + content
         content = re.sub(r'Wh_GetIntSetting\(L\"IconSize\"\)', 'Wh_GetIntSetting(L"TaskbarIconSize")', content, flags=re.DOTALL)
         content = re.sub(r'Wh_GetIntSetting\(L\"TaskbarButtonWidth\"\)', 'Wh_GetIntSetting(L"TaskbarButtonSize")', content, flags=re.DOTALL)
-        content = re.sub(r' = Wh_GetIntSetting\(L\"TaskbarHeight\"\);', ' = Wh_GetIntSetting(L"TaskbarHeight") + (abs(Wh_GetIntSetting(L"TaskbarOffsetY"))*2);', content, flags=re.DOTALL)
+        content = re.sub(r' = Wh_GetIntSetting\(L\"TaskbarHeight\"\);', ' = Wh_GetIntSetting(L"TaskbarHeight") + ((Wh_GetIntSetting(L"FlatTaskbarBottomCorners") || Wh_GetIntSetting(L"FullWidthTaskbarBackground"))?0:(abs(Wh_GetIntSetting(L"TaskbarOffsetY"))*2));', content, flags=re.DOTALL)
+        content = re.sub(r"void LoadSettingsTBIconSize\(\) \{.*?}", r"""
+void LoadSettingsTBIconSize() {
+  g_settings_tbiconsize.iconSize = Wh_GetIntSetting(L"TaskbarIconSize");
+  if (g_settings_tbiconsize.iconSize <= 0) g_settings_tbiconsize.iconSize = 44;
+  g_settings_tbiconsize.taskbarHeight = Wh_GetIntSetting(L"TaskbarHeight");
+
+  g_settings_tbiconsize.taskbarHeight = Wh_GetIntSetting(L"TaskbarHeight");
+  if (g_settings_tbiconsize.taskbarHeight <= 0) g_settings_tbiconsize.taskbarHeight = 78;
+  g_settings_tbiconsize.taskbarHeight = abs(g_settings_tbiconsize.taskbarHeight);
+  if (g_settings_tbiconsize.taskbarHeight > 200) g_settings_tbiconsize.taskbarHeight = 200;
+  if (g_settings_tbiconsize.taskbarHeight < 44) g_settings_tbiconsize.taskbarHeight = 44;
+  int TaskbarOffsetY = abs(Wh_GetIntSetting(L"TaskbarOffsetY"));
+  if (TaskbarOffsetY < 0) TaskbarOffsetY = 6;
+  int heightExpansion = ((Wh_GetIntSetting(L"FlatTaskbarBottomCorners") || Wh_GetIntSetting(L"FullWidthTaskbarBackground")) ? 0 : (abs(TaskbarOffsetY) * 2));
+  g_settings_tbiconsize.taskbarHeight = g_settings_tbiconsize.taskbarHeight + heightExpansion;
+  int value = Wh_GetIntSetting(L"TaskbarButtonSize");
+  if (value <= 0) value = 74;
+  g_settings_tbiconsize.taskbarButtonWidth = value;
+}
+    """, content, flags=re.DOTALL)
+
         return content
 
 
@@ -100,14 +136,16 @@ class TaskbarIconSizeMod(URLProcessor):
 class StartButtonPosition(URLProcessor):
     def __init__(self):
         url = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/refs/heads/main/mods/taskbar-start-button-position.wh.cpp"
-        super().__init__(url, "StartButtonPosition")
+        super().__init__(url, "StartButtonPosition", "b")
 
     def format_content(self, content):
         content = re.sub(r"std::atomic<bool> g_taskbarViewDllLoaded;", "", content, flags=re.DOTALL)
         content = re.sub(r"std::atomic<bool> g_unloading;", "", content, flags=re.DOTALL)
         content = re.sub(r"typedef enum MONITOR_DPI_TYPE {.*?} MONITOR_DPI_TYPE;", "", content, flags=re.DOTALL)
 
-        content = re.sub(r"HRESULT WINAPI IUIElement_Arrange_Hook", "HRESULT WINAPI IUIElement_Arrange_Hook_"+self.name, content, flags= re.DOTALL)
+        content = re.sub(r"HRESULT WINAPI IUIElement_Arrange_Hook", "HRESULT WINAPI IUIElement_Arrange_Hook_" + self.name, content, flags=re.DOTALL)
+        content = re.sub(r"LoadSettingsStartButtonPosition\(\);", "", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"LoadLibrary\(L\"dwmapi.dll\"\);", "nullptr;", content, flags=re.MULTILINE | re.DOTALL)
 
         content = re.sub(r"HWND GetTaskbarWnd\(\).*?(?:^}$)", "", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"FrameworkElement EnumChildElements\(.*?(?:^}$)", "", content, flags=re.MULTILINE | re.DOTALL)
@@ -120,23 +158,85 @@ class StartButtonPosition(URLProcessor):
         content = re.sub(r"LoadLibraryExW_t LoadLibraryExW_Original;", "", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"LoadLibraryExW_Hook", "LoadLibraryExW_Hook_" + self.name, content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"bool ApplyStyle\(.*?(?:^}$)", "", content, flags=re.MULTILINE | re.DOTALL)
-        content = re.sub(r"element\.Dispatcher\(\)\.TryRunAsync\(\s+winrt::Windows::UI::Core::CoreDispatcherPriority::High,\s+\[element\]\(\) {", "element.Dispatcher().TryRunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High,[element]() {\\n ApplySettingsFromTaskbarThread(); \\n", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"element\.Dispatcher\(\)\.TryRunAsync\(\s+winrt::Windows::UI::Core::CoreDispatcherPriority::High,\s+\[element\]\(\) {", "element.Dispatcher().TryRunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High,[element]() { \\n", content,
+                         flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"Wh_GetIntSetting\(L\"startMenuOnTheLeft\"\);", "0;", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"Wh_GetIntSetting\(L\"startMenuWidth\"\);", "0;", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"HWND hTaskbarWnd = GetTaskbarWnd.*?}", "", content, flags=re.MULTILINE | re.DOTALL)
 
-        content = re.sub(r"margin\.Right = 0;", "", content, flags=re.DOTALL|re.MULTILINE )
+        content = re.sub(r"margin\.Right = 0;", "", content, flags=re.DOTALL | re.MULTILINE)
         content = re.sub(r"margin\.Right = -width;", "", content, flags=re.DOTALL)
         content = re.sub(r"return IUIElement_Arrange_Original\(pThis, &newRect\);", "return original();", content, flags=re.DOTALL)
+        content = re.sub(r"if \(!ApplyStyle\(xamlRoot\)\) \{.*?}",
+                         r"""
+if (!debounceTimer) {
+  RunFromWindowThread(hWnd, [](void* pParam) { InitializeDebounce(); }, 0);
+  return TRUE;
+}
+auto xamlRootContent = xamlRoot.Content().try_as<FrameworkElement>();
+if (!xamlRootContent || !debounceTimer) return TRUE;
 
-        content = "bool ApplyStyle(XamlRoot xamlRoot);\n" + content
+if (xamlRootContent && xamlRootContent.Dispatcher()) {
+  xamlRootContent.Dispatcher().TryRunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High, [xamlRootContent]() {
+    if (!ApplyStyle(xamlRootContent)) {
+      Wh_Log(L"ApplyStyles failed");
+    }
+  });
+  return TRUE;
+}
+""",
+                         content, flags=re.DOTALL | re.MULTILINE)
+        content = re.sub(r"void Wh_ModUninitStartButtonPosition\(\) {", "void Wh_ModUninitStartButtonPosition() {if(true)return;", content, flags=re.MULTILINE | re.DOTALL)
+
+        # hooks
+        content = re.sub(r"WindhawkUtils::SYMBOL_HOOK taskbarDllHooks\[\] = \{", fr"WindhawkUtils::SYMBOL_HOOK taskbarDllHooks[] = {{{read_file(os.path.join(hooks_dir, "taskbar.dll_sigs.cpp"))}", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"WindhawkUtils::SYMBOL_HOOK symbolHooks\[\] = \{", fr"WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {{{read_file(os.path.join(hooks_dir, "Taskbar.View.dll_sigs.cpp"))}", content, flags=re.MULTILINE | re.DOTALL)
+
+        content = re.sub(r"bool HookTaskbarDllSymbolsStartButtonPosition\(\) \{", fr"""{read_file(os.path.join(hooks_dir, "taskbar.dll_methods.cpp"))}
+bool HookTaskbarDllSymbolsStartButtonPosition() {{""", content, flags=re.MULTILINE | re.DOTALL)
+
+        content = re.sub(r"bool HookTaskbarViewDllSymbolsStartButtonPosition\(HMODULE module\) \{", fr"""{read_file(os.path.join(hooks_dir, "Taskbar.View.dll_methods.cpp"))}
+bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {{""", content, flags=re.MULTILINE | re.DOTALL)
+
+        content = "bool ApplyStyle(FrameworkElement element);\nbool InitializeDebounce();\nDispatcherTimer debounceTimer{nullptr};\n" + content
         return content
 
 
-if __name__ == "__main__":
+######################################################################
+
+class TaskbarStylerMod(URLProcessor):
+    def __init__(self):
+        url = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/refs/heads/main/mods/windows-11-taskbar-styler.wh.cpp"
+        super().__init__(url, "TaskbarStyler", "c")
+
+    def format_content(self, content):
+        content = re.sub(r"^const\sTheme\sg_.*?\}\}\;", "", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"^void ProcessAllStylesFromSettings\(\) {.*?(^}$)", "void ProcessAllStylesFromSettings() {}", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"RunFromWindowThread\(", "RunFromWindowThread" + self.name + "(", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"// clang-format off", "", content, flags=re.DOTALL)
+        content = re.sub(r"// clang-format on", "", content, flags=re.DOTALL)
+
+        return content
+
+
+######################################################################
+
+def generate_mod_art():
+    print(generate_slash_block("Dock-like"))
+
+
+def process_all_mods():
+    generate_mod_art()
     processors = [
         TaskbarIconSizeMod(),
-        StartButtonPosition()
+        StartButtonPosition(),
+        # TaskbarStylerMod()
     ]
 
     for processor in processors:
         processor.process()
+
+
+if __name__ == "__main__":
+    hooks_dir = "../mod-parts/hooks/"
+    process_all_mods()

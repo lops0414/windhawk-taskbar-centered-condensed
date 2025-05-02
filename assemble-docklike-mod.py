@@ -1,3 +1,4 @@
+import glob
 import os
 import re
 
@@ -46,21 +47,27 @@ def remove_options_section(readme_contents):
     return new_contents.strip()
 
 
-def main(version="1.0.0"):
+def read_file(path):
+    with open(path, 'r', encoding='utf-8') as f:
+        contents = f.read()
+    return contents
+
+
+def remove_cpp_comments(code: str) -> str:
+    code = re.sub(r'/\*.*?\*/', '', code, flags=re.DOTALL)
+    code = re.sub(r'//.*', '', code)
+    code = '\n'.join(line for line in (l.strip() for l in code.splitlines()) if line)
+    return code
+
+def main(version="1.3.0"):
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    header_path = os.path.join(base_dir, 'mod-parts', 'dock-like-mod-header.txt')
     readme_path = os.path.join(base_dir, 'README.md')
-    mod_settings_path = os.path.join(base_dir, 'mod-parts', 'mod-settings.yml')
-    taskbar_icon_path = os.path.join(base_dir, 'dependencies', 'modified-dependencies', 'taskbar-icon-size.wh.cpp')
-    taskbar_start_path = os.path.join(base_dir, 'dependencies', 'modified-dependencies', 'taskbar-start-button-position.wh.cpp')
-    docklike_mod_path = os.path.join(base_dir, 'mod-parts', 'docklike-mod.cpp')
+    dependencies_dir_path = os.path.join(base_dir, 'dependencies', 'modified-dependencies')
     output_path = os.path.join(base_dir, 'assembled-mod.cpp')
-    with open(readme_path, 'r', encoding='utf-8') as f:
-        readme_contents = f.read()
-    with open(mod_settings_path, 'r', encoding='utf-8') as f:
-        mod_settings_contents = f.read()
-    with open(header_path, 'r', encoding='utf-8') as f:
-        header_contents = f.read()
+
+    readme_contents = read_file(readme_path)
+    header_contents = read_file(os.path.join(base_dir, 'mod-parts', 'dock-like-mod-header.txt'))
+    mod_settings_contents = read_file(os.path.join(base_dir, 'mod-parts', 'mod-settings.yml'))
 
     options_table = generate_options_table(mod_settings_contents)
     options_section = f"# Options\n\n{options_table}\n"
@@ -75,23 +82,38 @@ def main(version="1.0.0"):
     header_contents = header_contents.replace('{mod_settings}', re.sub(r'^\s*\$type:.*$', '', mod_settings_contents, flags=re.MULTILINE).strip())
     header_contents = header_contents.replace('{version_code}', version)
 
-    with open(taskbar_icon_path, 'r', encoding='utf-8') as f:
-        taskbar_icon_contents = f.read()
-    with open(taskbar_start_path, 'r', encoding='utf-8') as f:
-        taskbar_start_contents = f.read()
-    with open(docklike_mod_path, 'r', encoding='utf-8') as f:
-        docklike_mod_contents = f.read()
+    merged_contents = header_contents + "\n\n"
+    for cpp_file_path in glob.glob(os.path.join(dependencies_dir_path, '*.cpp')):
+        with open(cpp_file_path, 'r', encoding='utf-8') as f:
+            cpp_contents = f.read()
+            merged_contents += f"{cpp_contents}\n\n"
 
-    merged_contents = (
-            header_contents + "\n\n" +
-            taskbar_icon_contents + "\n\n" +
-            taskbar_start_contents + "\n\n" +
-            docklike_mod_contents
-    )
+    merged_contents = f"""
+{merged_contents.strip()}
+
+{read_file(os.path.join(base_dir, 'mod-parts', 'ascii-art.txt')).strip()}
+
+{read_file(os.path.join(base_dir, 'mod-parts', 'utils-style-xml.cpp')).strip()}
+
+{read_file(os.path.join(base_dir, 'mod-parts', 'utils-set-image-source-async.cpp')).strip()}
+
+{read_file(os.path.join(base_dir, 'mod-parts', 'utils-debouncer.cpp')).strip()}
+
+{read_file(os.path.join(base_dir, 'mod-parts', 'utils-icon-scanner.cpp')).strip()}
+
+{read_file(os.path.join(base_dir, 'mod-parts', 'utils-apply-style-helpers.cpp')).strip()}
+
+{read_file(os.path.join(base_dir, 'mod-parts', 'docklike-mod.cpp')).strip()}
+"""
 
     with open(output_path, 'w', encoding='utf-8') as f:
         f.write(merged_contents)
 
+    print("Saved assembled mod")
+
 
 if __name__ == '__main__':
+    from dependencies import main as dependency_maker
+
+    dependency_maker.process_all_mods()
     main()

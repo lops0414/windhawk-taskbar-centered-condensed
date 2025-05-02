@@ -1,17 +1,20 @@
 
-/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-////  .___________.     ___           _______. __  ___ .______        ___      .______       __    __   _______  __    _______  __    __  .___________.  ////
-////  |           |    /   \         /       ||  |/  / |   _  \      /   \     |   _  \     |  |  |  | |   ____||  |  /  _____||  |  |  | |           |  ////
-////  `---|  |----`   /  ^  \       |   (----`|  '  /  |  |_)  |    /  ^  \    |  |_)  |    |  |__|  | |  |__   |  | |  |  __  |  |__|  | `---|  |----`  ////
-////      |  |       /  /_\  \       \   \    |    <   |   _  <    /  /_\  \   |      /     |   __   | |   __|  |  | |  | |_ | |   __   |     |  |       ////
-////      |  |      /  _____  \  .----)   |   |  .  \  |  |_)  |  /  _____  \  |  |\  \----.|  |  |  | |  |____ |  | |  |__| | |  |  |  |     |  |       ////
-////      |__|     /__/     \__\ |_______/    |__|\__\ |______/  /__/     \__\ | _| `._____||__|  |__| |_______||__|  \______| |__|  |__|     |__|       ////
-////                                                                                                                                                     ////
-/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-/////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////  .___________..______    __    ______   ______   .__   __.      _______. __   ________   _______   ////
+////  |           ||   _  \  |  |  /      | /  __  \  |  \ |  |     /       ||  | |       /  |   ____|  ////
+////  `---|  |----`|  |_)  | |  | |  ,----'|  |  |  | |   \|  |    |   (----`|  | `---/  /   |  |__     ////
+////      |  |     |   _  <  |  | |  |     |  |  |  | |  . `  |     \   \    |  |    /  /    |   __|    ////
+////      |  |     |  |_)  | |  | |  `----.|  `--'  | |  |\   | .----)   |   |  |   /  /----.|  |____   ////
+////      |__|     |______/  |__|  \______| \______/  |__| \__| |_______/    |__|  /________||_______|  ////
+////                                                                                                    ////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////////////////////////////////
+void ApplySettingsDebounced(int delayMs);
+void ApplySettingsDebounced();
+void ApplySettingsFromTaskbarThreadIfRequired();
 #include <windhawk_utils.h>
 #undef GetCurrentTime
 #include <winrt/Windows.Foundation.h>
@@ -32,7 +35,7 @@ struct {
     int iconSize;
     int taskbarHeight;
     int taskbarButtonWidth;
-} g_settings_taskbarheight;
+} g_settings_tbiconsize;
 std::atomic<bool> g_taskbarViewDllLoaded;
 std::atomic<bool> g_applyingSettings;
 std::atomic<bool> g_pendingMeasureOverride;
@@ -104,7 +107,7 @@ ResourceDictionary_Lookup_Hook(void* pThis,
     if (!valueDouble) {
         return ret;
     }
-    double newValueDouble = g_settings_taskbarheight.taskbarButtonWidth;
+    double newValueDouble = g_settings_tbiconsize.taskbarButtonWidth;
     if (newValueDouble != *valueDouble) {
         Wh_Log(L"Overriding value %s: %f->%f", keyString->c_str(), *valueDouble,
                newValueDouble);
@@ -119,8 +122,8 @@ IconUtils_GetIconSize_t IconUtils_GetIconSize_Original;
 void WINAPI IconUtils_GetIconSize_Hook(bool isSmall, int type, SIZE* size) {
     IconUtils_GetIconSize_Original(isSmall, type, size);
     if (!g_unloading && !isSmall) {
-        size->cx = MulDiv(size->cx, g_settings_taskbarheight.iconSize, 24);
-        size->cy = MulDiv(size->cy, g_settings_taskbarheight.iconSize, 24);
+        size->cx = MulDiv(size->cx, g_settings_tbiconsize.iconSize, 24);
+        size->cy = MulDiv(size->cy, g_settings_tbiconsize.iconSize, 24);
     }
 }
 using IconContainer_IsStorageRecreationRequired_t = bool(WINAPI*)(void* pThis,
@@ -160,7 +163,7 @@ ULONG_PTR WINAPI CIconLoadingFunctions_GetClassLongPtrW_Hook(void* pThis,
                                                              HWND hWnd,
                                                              int nIndex) {
     
-    if (!g_unloading && nIndex == GCLP_HICON && g_settings_taskbarheight.iconSize <= 16) {
+    if (!g_unloading && nIndex == GCLP_HICON && g_settings_tbiconsize.iconSize <= 16) {
         nIndex = GCLP_HICONSM;
     }
     ULONG_PTR ret =
@@ -187,7 +190,7 @@ CIconLoadingFunctions_SendMessageCallbackW_Hook(void* pThis,
                                                 ULONG_PTR dwData) {
     
     if (!g_unloading && Msg == WM_GETICON && wParam == ICON_BIG &&
-        g_settings_taskbarheight.iconSize <= 16) {
+        g_settings_tbiconsize.iconSize <= 16) {
         wParam = ICON_SMALL2;
     }
     BOOL ret = CIconLoadingFunctions_SendMessageCallbackW_Original(
@@ -224,7 +227,7 @@ int WINAPI TaskListItemViewModel_GetIconHeight_Hook(void* pThis,
     int ret =
         TaskListItemViewModel_GetIconHeight_Original(pThis, param1, iconHeight);
     if (!g_unloading) {
-        *iconHeight = g_settings_taskbarheight.iconSize;
+        *iconHeight = g_settings_tbiconsize.iconSize;
     }
     return ret;
 }
@@ -239,7 +242,7 @@ int WINAPI TaskListGroupViewModel_GetIconHeight_Hook(void* pThis,
     int ret = TaskListGroupViewModel_GetIconHeight_Original(pThis, param1,
                                                             iconHeight);
     if (!g_unloading) {
-        *iconHeight = g_settings_taskbarheight.iconSize;
+        *iconHeight = g_settings_tbiconsize.iconSize;
     }
     return ret;
 }
@@ -252,7 +255,7 @@ TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_Hook(
     int enumTaskbarSize) {
     Wh_Log(L"> %d", enumTaskbarSize);
     if (!g_unloading && (enumTaskbarSize == 1 || enumTaskbarSize == 2)) {
-        return g_settings_taskbarheight.iconSize;
+        return g_settings_tbiconsize.iconSize;
     }
     return TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_Original(
         enumTaskbarSize);
@@ -264,7 +267,7 @@ TaskbarConfiguration_GetIconHeightInViewPixels_double_t
 double WINAPI
 TaskbarConfiguration_GetIconHeightInViewPixels_double_Hook(double baseHeight) {
     if (!g_unloading) {
-        return g_settings_taskbarheight.iconSize;
+        return g_settings_tbiconsize.iconSize;
     }
     return TaskbarConfiguration_GetIconHeightInViewPixels_double_Original(
         baseHeight);
@@ -653,7 +656,7 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
             if (*mediumTaskbarButtonExtent >= 1 &&
                 *mediumTaskbarButtonExtent < 10000) {
                 double newValue =
-                    g_unloading ? 44 : g_settings_taskbarheight.taskbarButtonWidth;
+                    g_unloading ? 44 : g_settings_tbiconsize.taskbarButtonWidth;
                 if (newValue != *mediumTaskbarButtonExtent) {
                     Wh_Log(
                         L"Updating MediumTaskbarButtonExtent for "
@@ -677,7 +680,7 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
                     FindChildByName(taskListButtonElement, L"IconPanel")) {
                 if (auto iconElement =
                         FindChildByName(iconPanelElement, L"Icon")) {
-                    double iconSize = g_unloading ? 24 : g_settings_taskbarheight.iconSize;
+                    double iconSize = g_unloading ? 24 : g_settings_tbiconsize.iconSize;
                     iconElement.Width(iconSize);
                     iconElement.Height(iconSize);
                 }
@@ -723,7 +726,7 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
         return;
     }
     auto buttonPadding = panelElement.Padding();
-    double newWidth = (g_unloading ? 44 : g_settings_taskbarheight.taskbarButtonWidth) - 4 +
+    double newWidth = (g_unloading ? 44 : g_settings_tbiconsize.taskbarButtonWidth) - 4 +
                       (buttonPadding.Left + buttonPadding.Right);
     if (newWidth != buttonWidth) {
         Wh_Log(L"Updating MediumTaskbarButtonExtent for %s: %f->%f",
@@ -761,7 +764,7 @@ void WINAPI RepeatButton_Width_Hook(void* pThis, double width) {
     if (!augmentedEntryPointContentGrid) {
         return;
     }
-    double marginValue = static_cast<double>(40 - g_settings_taskbarheight.iconSize) / 2;
+    double marginValue = static_cast<double>(40 - g_settings_tbiconsize.iconSize) / 2;
     if (marginValue < 0) {
         marginValue = 0;
     }
@@ -873,11 +876,26 @@ auto WINAPI SHAppBarMessage_Hook(DWORD dwMessage, PAPPBARDATA pData) {
     }
     return ret;
 }
-void LoadSettingsTaskbarHeight() {
-    g_settings_taskbarheight.iconSize = Wh_GetIntSetting(L"TaskbarIconSize");
-    g_settings_taskbarheight.taskbarHeight = Wh_GetIntSetting(L"TaskbarHeight") + (abs(Wh_GetIntSetting(L"TaskbarOffsetY"))*2);
-    g_settings_taskbarheight.taskbarButtonWidth = Wh_GetIntSetting(L"TaskbarButtonSize");
+
+void LoadSettingsTBIconSize() {
+  g_settings_tbiconsize.iconSize = Wh_GetIntSetting(L"TaskbarIconSize");
+  if (g_settings_tbiconsize.iconSize <= 0) g_settings_tbiconsize.iconSize = 44;
+  g_settings_tbiconsize.taskbarHeight = Wh_GetIntSetting(L"TaskbarHeight");
+
+  g_settings_tbiconsize.taskbarHeight = Wh_GetIntSetting(L"TaskbarHeight");
+  if (g_settings_tbiconsize.taskbarHeight <= 0) g_settings_tbiconsize.taskbarHeight = 78;
+  g_settings_tbiconsize.taskbarHeight = abs(g_settings_tbiconsize.taskbarHeight);
+  if (g_settings_tbiconsize.taskbarHeight > 200) g_settings_tbiconsize.taskbarHeight = 200;
+  if (g_settings_tbiconsize.taskbarHeight < 44) g_settings_tbiconsize.taskbarHeight = 44;
+  int TaskbarOffsetY = abs(Wh_GetIntSetting(L"TaskbarOffsetY"));
+  if (TaskbarOffsetY < 0) TaskbarOffsetY = 6;
+  int heightExpansion = ((Wh_GetIntSetting(L"FlatTaskbarBottomCorners") || Wh_GetIntSetting(L"FullWidthTaskbarBackground")) ? 0 : (abs(TaskbarOffsetY) * 2));
+  g_settings_tbiconsize.taskbarHeight = g_settings_tbiconsize.taskbarHeight + heightExpansion;
+  int value = Wh_GetIntSetting(L"TaskbarButtonSize");
+  if (value <= 0) value = 74;
+  g_settings_tbiconsize.taskbarButtonWidth = value;
 }
+    
 HWND GetTaskbarWnd() {
     HWND hTaskbarWnd = FindWindow(L"Shell_TrayWnd", nullptr);
     DWORD processId = 0;
@@ -896,7 +914,7 @@ bool ProtectAndMemcpy(DWORD protect, void* dst, const void* src, size_t size) {
     VirtualProtect(dst, size, oldProtect, &oldProtect);
     return true;
 }
-void ApplySettingsTaskbarHeight(int taskbarHeight) {
+void ApplySettingsTBIconSize(int taskbarHeight) {
     if (taskbarHeight < 2) {
         taskbarHeight = 2;
     }
@@ -1131,7 +1149,7 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
     }
     return true;
 }
-bool HookTaskbarDllSymbolsTaskbarHeight() {
+bool HookTaskbarDllSymbolsTBIconSize() {
     HMODULE module = LoadLibrary(L"taskbar.dll");
     if (!module) {
         Wh_Log(L"Failed to load taskbar.dll");
@@ -1205,10 +1223,10 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName,
     }
     return module;
 }
-BOOL Wh_ModInitTaskbarHeight() {
+BOOL Wh_ModInitTBIconSize() {
     
-    LoadSettingsTaskbarHeight();
-    if (!HookTaskbarDllSymbolsTaskbarHeight()) {
+    LoadSettingsTBIconSize();
+    if (!HookTaskbarDllSymbolsTBIconSize()) {
         return FALSE;
     }
     WindhawkUtils::Wh_SetFunctionHookT(SHAppBarMessage, SHAppBarMessage_Hook,
@@ -1230,7 +1248,7 @@ BOOL Wh_ModInitTaskbarHeight() {
     }
     return TRUE;
 }
-void Wh_ModAfterInitTaskbarHeight() {
+void Wh_ModAfterInitTBIconSize() {
     
     if (!g_taskbarViewDllLoaded) {
         if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
@@ -1242,21 +1260,21 @@ void Wh_ModAfterInitTaskbarHeight() {
             }
         }
     }
-    ApplySettingsTaskbarHeight(g_settings_taskbarheight.taskbarHeight);
+    ApplySettingsTBIconSize(g_settings_tbiconsize.taskbarHeight);
 }
-void Wh_ModBeforeUninitTaskbarHeight() {
+void Wh_ModBeforeUninitTBIconSize() {
     
     g_unloading = true;
-    ApplySettingsTaskbarHeight(g_originalTaskbarHeight ? g_originalTaskbarHeight : 48);
+    ApplySettingsTBIconSize(g_originalTaskbarHeight ? g_originalTaskbarHeight : 48);
 }
-void Wh_ModUninitTaskbarHeight() {
+void Wh_ModUninitTBIconSize() {
     
     while (g_hookCallCounter > 0) {
         Sleep(100);
     }
 }
-void Wh_ModSettingsChangedTaskbarHeight() {
+void Wh_ModSettingsChangedTBIconSize() {
     
-    LoadSettingsTaskbarHeight();
-    ApplySettingsTaskbarHeight(g_settings_taskbarheight.taskbarHeight);
+    LoadSettingsTBIconSize();
+    ApplySettingsTBIconSize(g_settings_tbiconsize.taskbarHeight);
 }
