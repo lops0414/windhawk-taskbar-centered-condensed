@@ -12,7 +12,7 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-bool ApplyStyle(FrameworkElement element);
+bool ApplyStyle(FrameworkElement const& element);
 bool InitializeDebounce();
 DispatcherTimer debounceTimer{nullptr};
 #include <windhawk_utils.h>
@@ -31,7 +31,7 @@ struct {
     bool startMenuOnTheLeft;
     int startMenuWidth;
 } g_settings_startbuttonposition;
-
+std::atomic<bool> g_taskbarViewDllLoadedStartButtonPosition;
 
 HWND g_startMenuWnd;
 int g_startMenuOriginalWidth;
@@ -180,7 +180,7 @@ if (!debounceTimer) {
   RunFromWindowThread(hWnd, [](void* pParam) { InitializeDebounce(); }, 0);
   return TRUE;
 }
-auto xamlRootContent = xamlRoot.Content().try_as<FrameworkElement>();
+const auto xamlRootContent = xamlRoot.Content().try_as<FrameworkElement>();
 if (!xamlRootContent || !debounceTimer) return TRUE;
 
 if (xamlRootContent && xamlRootContent.Dispatcher()) {
@@ -309,13 +309,13 @@ using TrayUI__Hide_t = void(WINAPI*)(void* pThis);
 TrayUI__Hide_t TrayUI__Hide_Original;
 void WINAPI TrayUI__Hide_Hook(void* pThis) {
   TrayUI__Hide_Original(pThis);
-  ApplySettingsDebounced();
+  ApplySettingsFromTaskbarThreadIfRequired();
 }
 using CSecondaryTray__AutoHide_t = void(WINAPI*)(void* pThis, bool param1);
 CSecondaryTray__AutoHide_t CSecondaryTray__AutoHide_Original;
 void WINAPI CSecondaryTray__AutoHide_Hook(void* pThis, bool param1) {
   CSecondaryTray__AutoHide_Original(pThis, param1);
-  ApplySettingsDebounced();
+  ApplySettingsFromTaskbarThreadIfRequired();
 }
 using TrayUI_WndProc_t = LRESULT(WINAPI*)(void* pThis, HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, bool* flag);
 TrayUI_WndProc_t TrayUI_WndProc_Original;
@@ -334,14 +334,14 @@ CTaskBand__ProcessWindowDestroyed_t CTaskBand__ProcessWindowDestroyed_Original;
 void WINAPI CTaskBand__ProcessWindowDestroyed_Hook(void* pThis, void* pHwnd) {
   Wh_Log(L"CTaskBand::CTaskBand__ProcessWindowDestroyed_Hook Hook");
   CTaskBand__ProcessWindowDestroyed_Original(pThis, pHwnd);
-  ApplySettingsDebounced();
+  ApplySettingsFromTaskbarThreadIfRequired();
 }
 using CTaskBand__InsertItem_t = long(WINAPI*)(void* pThis, void* pHwnd, void** ppTaskItem, void* pHwnd1, void* pHwnd2);
 CTaskBand__InsertItem_t CTaskBand__InsertItem_Original;
 long WINAPI CTaskBand__InsertItem_Hook(void* pThis, void* pHwnd, void** ppTaskItem, void* pHwnd1, void* pHwnd2) {
   Wh_Log(L"CTaskBand::_InsertItem Hook");
   auto original_call = CTaskBand__InsertItem_Original(pThis, pHwnd, ppTaskItem, pHwnd1, pHwnd2);
-  ApplySettingsDebounced(100);
+  ApplySettingsFromTaskbarThreadIfRequired();
   return original_call;
 }
 using CTaskBand__UpdateAllIcons_t = void(WINAPI*)(void* pThis);
@@ -349,14 +349,14 @@ CTaskBand__UpdateAllIcons_t CTaskBand__UpdateAllIcons_Original;
 void WINAPI CTaskBand__UpdateAllIcons_Hook(void* pThis) {
   Wh_Log(L"CTaskBand::_UpdateAllIcons Hook");
   CTaskBand__UpdateAllIcons_Original(pThis);
-  ApplySettingsDebounced();
+  ApplySettingsFromTaskbarThreadIfRequired();
 }
 using CTaskBand__TaskOrderChanged_t = void(WINAPI*)(void* pThis, void* pTaskGroup, int param);
 CTaskBand__TaskOrderChanged_t CTaskBand__TaskOrderChanged_Original;
 void WINAPI CTaskBand__TaskOrderChanged_Hook(void* pThis, void* pTaskGroup, int param) {
   Wh_Log(L"CTaskBand::TaskOrderChanged Hook");
   CTaskBand__TaskOrderChanged_Original(pThis, pTaskGroup, param);
-  ApplySettingsDebounced();
+  ApplySettingsFromTaskbarThreadIfRequired();
 }
 using CImpWndProc__WndProc_t = __int64(WINAPI*)(void* pThis, void* pHwnd, unsigned int msg, unsigned __int64 wParam, __int64 lParam);
 CImpWndProc__WndProc_t CImpWndProc__WndProc_Original;
@@ -395,15 +395,47 @@ CTaskBand__UpdateItemIcon_WithArgs_t CTaskBand__UpdateItemIcon_WithArgs_Original
 void WINAPI CTaskBand__UpdateItemIcon_WithArgs_Hook(void* pThis, ITaskGroup* param1, ITaskItem* param2) {
   Wh_Log(L"Method called: CTaskBand__UpdateItemIcon");
   CTaskBand__UpdateItemIcon_WithArgs_Original(pThis, param1, param2);
-  ApplySettingsDebounced(100);
+  ApplySettingsFromTaskbarThreadIfRequired();
 }
 using CTaskBand_RemoveIcon_WithArgs_t = void(WINAPI*)(void* pThis, ITaskItem* param1);
 CTaskBand_RemoveIcon_WithArgs_t CTaskBand_RemoveIcon_WithArgs_Original;
 void WINAPI CTaskBand_RemoveIcon_WithArgs_Hook(void* pThis, ITaskItem* param1) {
   Wh_Log(L"Method called: CTaskBand_RemoveIcon");
   CTaskBand_RemoveIcon_WithArgs_Original(pThis, param1);
-  ApplySettingsDebounced();
+//   ApplySettingsFromTaskbarThreadIfRequired();
 }
+
+
+using ITaskbarSettings_get_Alignment_t = HRESULT(WINAPI*)(void* pThis,int* alignment);
+ITaskbarSettings_get_Alignment_t ITaskbarSettings_get_Alignment_Original;
+HRESULT WINAPI ITaskbarSettings_get_Alignment_Hook(void* pThis,int* alignment) {
+    HRESULT ret = ITaskbarSettings_get_Alignment_Original(pThis, alignment);
+    if (SUCCEEDED(ret)) {
+        *alignment=1;
+    }
+    return ret;
+}
+
+
+//namespace ImmersiveIcons {  struct IconData2; }
+//using ImmersiveIcons_CreateIconBitmap_WithArgs_t = long(WINAPI*)(void* pThis, tagSIZE param1, tagSIZE param2, tagSIZE param3, unsigned long param4, bool param5, ImmersiveIcons::IconData2 const & param6, bool param7, HBITMAP__ * * param8);
+//ImmersiveIcons_CreateIconBitmap_WithArgs_t ImmersiveIcons_CreateIconBitmap_WithArgs_Original;
+//long WINAPI ImmersiveIcons_CreateIconBitmap_WithArgs_Hook(void* pThis, tagSIZE param1, tagSIZE param2, tagSIZE param3, unsigned long param4, bool param5, ImmersiveIcons::IconData2 const & param6, bool param7, HBITMAP__ * * param8) {
+//    Wh_Log(L"Method called: ImmersiveIcons_CreateIconBitmap | param1: %ldx%ld, param2: %ldx%ld, param3: %ldx%ld", param1.cx, param1.cy, param2.cx, param2.cy, param3.cx, param3.cy);
+//tagSIZE newParam1 = { param2.cx*5, param2.cy *5 };
+//    tagSIZE newParam2 = { param1.cx*5, param1.cy*5 };
+//    return ImmersiveIcons_CreateIconBitmap_WithArgs_Original(
+//        pThis,
+//        newParam1,
+//        newParam2,
+//        param3,
+//        param4,
+//        param5,
+//        param6,
+//        param7,
+//        param8
+//    );
+//}
 
 bool HookTaskbarDllSymbolsStartButtonPosition() {
     HMODULE module = LoadLibrary(L"taskbar.dll");
@@ -488,6 +520,17 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         &CSecondaryTray_v_WndProc_Original,
         CSecondaryTray_v_WndProc_Hook,
     },
+    {
+        {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::WindowsUdk::UI::Shell::implementation::TaskbarSettings,struct winrt::WindowsUdk::UI::Shell::ITaskbarSettings>::get_Alignment(int *))"},
+        &ITaskbarSettings_get_Alignment_Original,
+        ITaskbarSettings_get_Alignment_Hook,
+    },
+
+//     { {LR"(long __cdecl ImmersiveIcons::CreateIconBitmap(struct tagSIZE,struct tagSIZE,struct tagSIZE,unsigned long,bool,struct ImmersiveIcons::IconData2 const &,bool,struct HBITMAP__ * *))"},
+//                                         &ImmersiveIcons_CreateIconBitmap_WithArgs_Original,
+//                                         ImmersiveIcons_CreateIconBitmap_WithArgs_Hook } ,
+
+
         {
             {LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"},
             &CTaskBand_ITaskListWndSite_vftable,
@@ -520,19 +563,49 @@ static TaskbarTelemetry_StartItemPlateEntranceAnimation_t orig_StartItemPlateEnt
 void WINAPI Hook_StartItemEntranceAnimation_call(const bool& b) {
   Wh_Log(L"[Hook] TaskbarTelemetry::StartItemEntranceAnimation(%d)", b);
   orig_StartItemEntranceAnimation(b);
-  ApplySettingsDebounced();
+  ApplySettingsDebounced(150);
 }
 
 void WINAPI Hook_StartItemPlateEntranceAnimation_call(const bool& b) {
   Wh_Log(L"[Hook] TaskbarTelemetry::StartItemPlateEntranceAnimation(%d)", b);
   orig_StartItemPlateEntranceAnimation(b);
-  ApplySettingsDebounced();
+  ApplySettingsDebounced(150);
 }
 
+using TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_t = void(WINAPI*)(void* pThis);
+TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_t TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original;
+static void WINAPI TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Hook(void* pThis) {
+                Wh_Log(L"Method called: TaskbarTelemetry_StartEntranceAnimationCompleted");
+                TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original(pThis);
+  ApplySettingsDebounced(500);
+                return ;
+            }
+
+
+using TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_t = void(WINAPI*)(void* pThis);
+TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_t TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original;
+static void WINAPI TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook(void* pThis) {
+TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original(pThis);
+                Wh_Log(L"Method called: TaskbarTelemetry_StartHideAnimationCompleted");
+  ApplySettingsDebounced(500);
+                return  ;
+            }
 bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {
     WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {{{LR"(public: static void __cdecl TaskbarTelemetry::StartItemEntranceAnimation<bool const &>(bool const &))"}, &orig_StartItemEntranceAnimation, Hook_StartItemEntranceAnimation_call},
 
     {{LR"(public: static void __cdecl TaskbarTelemetry::StartItemPlateEntranceAnimation<bool const &>(bool const &))"}, &orig_StartItemPlateEntranceAnimation, Hook_StartItemPlateEntranceAnimation_call},
+
+{ {LR"(public: static void __cdecl TaskbarTelemetry::StartHideAnimationCompleted(void))"},
+                                         &TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original,
+                                         TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook },
+
+
+ { {LR"(public: static void __cdecl TaskbarTelemetry::StartEntranceAnimationCompleted(void))"},
+                                         &TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original,
+                                         TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Hook },
+
+
+
         {
             {LR"(public: __cdecl winrt::impl::consume_Windows_UI_Xaml_IUIElement<struct winrt::Windows::UI::Xaml::IUIElement>::Arrange(struct winrt::Windows::Foundation::Rect const &)const )"},
             &IUIElement_Arrange_Original,
@@ -548,8 +621,8 @@ bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {
 }
 
 void HandleLoadedModuleIfTaskbarView(HMODULE module, LPCWSTR lpLibFileName) {
-    if (!g_taskbarViewDllLoaded && GetTaskbarViewModuleHandle() == module &&
-        !g_taskbarViewDllLoaded.exchange(true)) {
+    if (!g_taskbarViewDllLoadedStartButtonPosition && GetTaskbarViewModuleHandle() == module &&
+        !g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) {
         Wh_Log(L"Loaded %s", lpLibFileName);
         if (HookTaskbarViewDllSymbolsStartButtonPosition(module)) {
             Wh_ApplyHookOperations();
@@ -695,7 +768,7 @@ BOOL Wh_ModInitStartButtonPosition() {
         return FALSE;
     }
     if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
-        g_taskbarViewDllLoaded = true;
+        g_taskbarViewDllLoadedStartButtonPosition = true;
         if (!HookTaskbarViewDllSymbolsStartButtonPosition(taskbarViewModule)) {
             return FALSE;
         }
@@ -724,9 +797,9 @@ BOOL Wh_ModInitStartButtonPosition() {
 }
 void Wh_ModAfterInitStartButtonPosition() {
     
-    if (!g_taskbarViewDllLoaded) {
+    if (!g_taskbarViewDllLoadedStartButtonPosition) {
         if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
-            if (!g_taskbarViewDllLoaded.exchange(true)) {
+            if (!g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) {
                 Wh_Log(L"Got Taskbar.View.dll");
                 if (HookTaskbarViewDllSymbolsStartButtonPosition(taskbarViewModule)) {
                     Wh_ApplyHookOperations();

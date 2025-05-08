@@ -4,21 +4,38 @@ import re
 # Simply paste the methods of interest inside the input_block block,
 # and it will generate the mod. Useful for tracking method execution
 # and identifying potential hooks.
-
+# input_block = r"""
+# Line 168: 	Line 13333: [00149450] public: virtual int __cdecl CTaskListThumbnailWnd::GetMargins(struct tagRECT *)const
+# 	Line 173: 	Line 13338: [001497F0] public: virtual int __cdecl CTaskListThumbnailWnd::GetThumbBarRectFromIndex(int,struct tagRECT *)const
+# 	Line 177: 	Line 13342: [00149930] public: virtual int __cdecl CTaskListThumbnailWnd::GetWindowLocation(struct tagRECT *)const
+# 		Line  46: 	Line  2187: [0003F848] private: float __cdecl CTaskListThumbnailWnd::_CalcThumbnailScale(class CDPA<struct ITaskThumbnail,class CTContainer_PolicyUnOwned<struct ITaskThumbnail> > const *,struct tagRECT const *,int,int,unsigned char,int *,int *,struct tagSIZE *)const
+# 	Line  51: 	Line  2193: [000403A0] public: virtual int __cdecl CTaskListThumbnailWnd::TryGetThumbShareRegionRectFromIndex(int,struct tagRECT *)const
+#
+# """
 input_block = r"""
-[008548A0] static  `winrt::Taskbar::implementation::SharedAnimations::StartRequestingAttentionAnimation'::`1'::dtor$1()
-[008548A0] static  `winrt::Taskbar::implementation::SharedAnimations::StartRunningIndicatorSizeChangeAnimation'::`1'::dtor$2()
-[007DDA94] public: void __cdecl winrt::Taskbar::implementation::SharedAnimations::StartTransitionFromOverflowToTaskbarScaleAnimation(struct winrt::Windows::UI::Xaml::UIElement const &,class std::chrono::duration<__int64,struct std::ratio<1,10000000> >)const 
-[008548A0] static  `winrt::Taskbar::implementation::SharedAnimations::StartAugmentedEntryPointEntranceAnimation'::`1'::dtor$1()
+	Line  27: 	Line  1311: [00019900] remove: long __cdecl ImmersiveIcons::LoadImmersiveIconThemeAware(unsigned short const *,struct ImmersiveIcons::LoadIconParams const &,struct HBITMAP__ * *)
+	Line  29: 	Line  1602: [000274AC] remove: long __cdecl ImmersiveIcons::CreateIconBitmap(struct tagSIZE,struct tagSIZE,struct tagSIZE,unsigned long,bool,struct ImmersiveIcons::IconData2 const &,bool,struct HBITMAP__ * *)
+	Line  30: 	Line  1603: [0002797C] remove: long __cdecl ImmersiveIcons::_LoadImmersiveIcon(unsigned short const *,struct ImmersiveIcons::LoadIconParams const &,struct HBITMAP__ * *,struct ImmersiveIcons::IconData2 *)
+	Line  40: 	Line  2186: [0003F778] remove: long __cdecl Remove::GetIconFromBitmap(struct HBITMAP__ *,struct HICON__ * *)
+	Line  46: 	Line  2655: [00050788] remove: long __cdecl Remove::ConvertHICONToWICBitmap(struct IWICImagingFactory *,struct HICON__ *,struct IWICBitmapSource * *)
+	Line  47: 	Line  2656: [000508A4] remove: long __cdecl NotifyIconUtilities::AddMarginsToBitmap(struct _MARGINS,unsigned int,unsigned int,struct IWICBitmapSource *,struct IWICBitmap * *)
 
+	Line  74: 	Line  5402: [000870DC] remove: long __cdecl GDIHelpers::AddBackgroundForIcon(struct HBITMAP__ *,unsigned long const &,struct tagSIZE const &,struct tagSIZE const &,struct tagSIZE const &,struct HBITMAP__ * *)
+	Line  92: 	Line  8850: [000D8500] public: virtual struct HBITMAP__ * __cdecl TrayUI::GetSettingsIconBitmapForSystemMenu(void)const 
+	Line  94: 	Line  9006: [000DE9A4] private: void __cdecl TrayUI::RenderSystemGlyphIcon(struct HDC__ *,struct tagSIZE,unsigned long,unsigned long,struct HBITMAP__ * *)
+	Line 113: 	Line 13661: [00154664] remove: void __cdecl Windows::Internal::Shell::IconConverter::ConvertToGrayscale(struct IWICBitmap *)
+	Line 115: 	Line 13861: [0015E830] public: virtual long __cdecl CIconLoadingFunctions::ConvertIconToBitmap(struct HICON__ *,struct tagSIZE const &,struct HBITMAP__ * *)
+	Line 117: 	Line 13863: [0015E9C4] remove: long __cdecl Remove::CreateBitmapFromIconWithAlpha(struct HICON__ *,int,struct HBITMAP__ * *)
+	
 """
+	# Line  59797: [007D7F74] public: static void __cdecl TaskbarTelemetry::StartItemPressedScaleAnimation(bool const &)
 
 
 def generate_hook_code(input_block, output_filename="generated_hooks.cpp"):
     input_block = re.sub(string=input_block, pattern=r"\s+Line\s+\d+\:\s", repl="\n", flags=re.MULTILINE | re.DOTALL)
     pattern = re.compile(
         r'\[\w+\]\s+'
-        r'(?P<access>public:|private:|protected:)\s+'
+        r'(?P<access>public:|private:|protected:|remove:)?\s+'
         r'(?P<virtual>virtual\s+)?'
         r'(?P<return_type>[\w\s\*\d\_\:]+?)\s+'
         r'__cdecl\s+'
@@ -131,7 +148,7 @@ def generate_hook_code(input_block, output_filename="generated_hooks.cpp"):
 // @version 0.1
 // @author  DarkionAvey
 // @include explorer.exe
-// @compilerOptions -ldwmapi -lole32 -loleaut32 -lruntimeobject -lshcore
+// @compilerOptions -ldwmapi -lole32 -loleaut32 -lruntimeobject -lshcore -lcomctl32 -Wl,--export-all-symbols
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -188,7 +205,7 @@ This mod prints the names of functions being called.
         init_function.append("        anyHooked = true;")
         init_function.append("    }")
         init_function.append("")
-    init_function.append("    if (!anyHooked) {")
+    init_function.append("    if (!anyHooked) {         Wh_Log(L\"Nothing was hooked\");")
     init_function.append("        return FALSE;")
     init_function.append("    }")
     init_function.append("    return TRUE;")

@@ -1,100 +1,61 @@
-struct {
-  int userDefinedTrayTaskGap;
-  int userDefinedTaskbarBackgroundHorizontalPadding;
-  unsigned int userDefinedTaskbarOffsetY;
-  unsigned int userDefinedTaskbarHeight;
-  unsigned int userDefinedTaskbarIconSize;
-  unsigned int userDefinedTrayIconSize;
-  unsigned int userDefinedTaskbarButtonSize;
-  unsigned int userDefinedTrayButtonSize;
-  float userDefinedTaskbarCornerRadius;
-  unsigned int userDefinedTaskButtonCornerRadius;
-  bool userDefinedFlatTaskbarBottomCorners;
-  unsigned int userDefinedTaskbarBackgroundOpacity;
-  unsigned int userDefinedTaskbarBackgroundTint;
-  unsigned int userDefinedTaskbarBackgroundLuminosity;
-  uint8_t userDefinedTaskbarBorderOpacity;
-  double userDefinedTaskbarBorderThickness;
-  bool userDefinedFullWidthTaskbarBackground;
-  bool userDefinedIgnoreShowDesktopButton;
-  bool userDefinedStyleTrayArea;
-  bool userDefinedTrayAreaDivider;
-  unsigned int borderColorR, borderColorG, borderColorB;
-} g_settings;
-struct {
-  int childrenCount = 0;
-  double rightMostEdge = 0.0;
-  double childrenWidth = 0.0;
-} g_lastTaskbarData;
+
 
 bool g_invalidateDimensions = true;
-bool g_wasOverflowing = false;
-signed int g_initOffsetX = -1;
-float g_lastTargetOffsetX = 0.0f, g_lastTargetWidth = 0.0f, g_lastTargetOffsetY = 0.0f;
-
-unsigned int g_lastChildrenWidthTaskbar = 0, g_lastTrayFrameWidth = 0;
 
 void ApplySettingsFromTaskbarThreadIfRequired() {
-  if (!g_sheduled_low_priority_update) {
-    g_sheduled_low_priority_update = true;
-    Wh_Log(L"Scheduled low priority update");  // it's low priority in the debounce sense, not the required sense.
+  if (!g_scheduled_low_priority_update) {
+    g_scheduled_low_priority_update = true;
+    Wh_Log(L"Scheduled low priority update");  // it's low priority in the debounce
+                                               // sense, not the required sense.
     ApplySettingsDebounced(-1);
   }
 }
 
-void SetDividerForElement(FrameworkElement element, float const& panelHeight, bool dividerVisible) {
-  //  if(!element)return;
+void SetDividerForElement(FrameworkElement const& element, float const& panelHeight, bool dividerVisible) {
+  if (!element) return;
 
-  // Wh_Log(L"Panel Height: %f", panelHeight);
-  // if (panelHeight <= 0.0f) {
-  //     Wh_Log(L"Invalid size detected! Panel Height: %f",  panelHeight);
-  //     return;
-  // }
-  // auto visual=winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(element);
-  // if(!visual)return;
-  //     auto compositor =visual .Compositor();
-  // if(!compositor)return;
+  if (panelHeight <= 0.0f) return;
 
-  //     auto shapeVisual = compositor.CreateShapeVisual();
+  auto visual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(element);
+  if (!visual) return;
+  auto compositor = visual.Compositor();  // :contentReference[oaicite:0]{index=0}
+  if (!compositor) return;
 
-  //   if (dividerVisible) {
+  auto shapeVisual = compositor.CreateShapeVisual();
+  if (!shapeVisual) return;
 
-  //     shapeVisual.Size({static_cast<float>(g_settings.userDefinedTaskbarBorderThickness), static_cast<float>(panelHeight - g_settings.userDefinedTaskbarBorderThickness * 2.0f)});
-  //     auto borderGeometry = compositor.CreateRectangleGeometry();
-  //     borderGeometry.Size({static_cast<float>( g_settings.userDefinedTaskbarBorderThickness), static_cast<float>(panelHeight - g_settings.userDefinedTaskbarBorderThickness * 2.0f)});
-  //     auto borderShape = compositor.CreateSpriteShape(borderGeometry);
-  //     winrt::Windows::UI::Color borderColor = {g_settings.userDefinedTaskbarBorderOpacity, static_cast<BYTE>(g_settings.borderColorR), static_cast<BYTE>(g_settings.borderColorG), static_cast<BYTE>(g_settings.borderColorB)};
-  //     borderShape.StrokeBrush(compositor.CreateColorBrush(borderColor));
-  //     borderShape.StrokeThickness(g_settings.userDefinedTaskbarBorderThickness);
-  //     borderShape.FillBrush(nullptr);
-  //     borderGeometry.Offset({0.0f, 0.0f});
-  //     shapeVisual.Shapes().Append(borderShape);
-  //     // shapeVisual.Offset({static_cast<float>(g_settings.userDefinedTrayTaskGap / -2.0f), static_cast<float>(g_settings.userDefinedTaskbarBorderThickness), 0.0f});
-  //   }
+  if (dividerVisible) {
+    auto borderThicknessFloat = static_cast<float>(g_settings.userDefinedTaskbarBorderThickness) * 2.0f;
+    shapeVisual.Size({borderThicknessFloat, panelHeight});
+    shapeVisual.Offset({0.0f, 0.0f, 0.0f});
+    auto lineGeometry = compositor.CreateLineGeometry();
+    lineGeometry.Start({0.0f, 0.0f});
+    lineGeometry.End({0.0f, panelHeight});
+    auto lineShape = compositor.CreateSpriteShape(lineGeometry);
+    winrt::Windows::UI::Color borderColor = {g_settings.userDefinedTaskbarBorderOpacity, static_cast<BYTE>(g_settings.borderColorR), static_cast<BYTE>(g_settings.borderColorG), static_cast<BYTE>(g_settings.borderColorB)};
 
-  //     winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(element, shapeVisual);
+    lineShape.StrokeBrush(compositor.CreateColorBrush(borderColor));
+
+    lineShape.StrokeThickness(borderThicknessFloat);
+    shapeVisual.Shapes().Append(lineShape);
+  }
+  winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::SetElementChildVisual(element, shapeVisual);  // :contentReference[oaicite:3]{index=3}
 }
 
 void ProcessStackPanelChildren(FrameworkElement const& stackPanel, float const& panelHeight) {
-  SetDividerForElement(stackPanel, panelHeight, g_settings.userDefinedTrayAreaDivider);
-
-  if (!g_settings.userDefinedStyleTrayArea) return;
+  if (!g_settings.userDefinedStyleTrayArea && g_trayIcons.empty()) return;
 
   auto userDefinedTaskButtonCornerRadius = std::to_wstring(g_settings.userDefinedTaskButtonCornerRadius);
   int childCount = Media::VisualTreeHelper::GetChildrenCount(stackPanel);
   for (int i = 0; i < childCount; ++i) {
     auto child = Media::VisualTreeHelper::GetChild(stackPanel, i).try_as<FrameworkElement>();
     if (!child) continue;
-    child.Width(g_settings.userDefinedTrayButtonSize);
-    child.Height(g_settings.userDefinedTaskbarHeight);
 
     auto notifyItemIcon = FindChildByName(child, L"NotifyItemIcon");
     if (!notifyItemIcon) continue;
 
     auto containerGrid = FindChildByName(notifyItemIcon, L"ContainerGrid");
     if (!containerGrid) continue;
-
-    SetElementPropertyFromString(containerGrid, L"Windows.UI.Xaml.Controls.Grid", L"CornerRadius", userDefinedTaskButtonCornerRadius);
 
     auto innerContentPresenter = FindChildByName(containerGrid, L"ContentPresenter");
     if (!innerContentPresenter) continue;
@@ -109,14 +70,41 @@ void ProcessStackPanelChildren(FrameworkElement const& stackPanel, float const& 
     if (!innerContainerGrid) continue;
 
     auto image = FindChildByClassName(innerContainerGrid, L"Windows.UI.Xaml.Controls.Image");
-    if (image) {
+
+    if (!image) continue;
+
+    auto imageCtrl = image.try_as<winrt::Windows::UI::Xaml::Controls::Image>();
+
+    if (!imageCtrl) continue;
+
+    if (g_settings.userDefinedStyleTrayArea) {
+      child.Width(g_settings.userDefinedTrayButtonSize);
+      child.Height(g_settings.userDefinedTaskbarHeight);
+
+      SetElementPropertyFromString(containerGrid, L"Windows.UI.Xaml.Controls.Grid", L"CornerRadius", userDefinedTaskButtonCornerRadius);
+
       image.Width(g_settings.userDefinedTrayIconSize);
       image.Height(g_settings.userDefinedTrayIconSize);
     }
+
+//    unsigned int targetImageSize = g_settings.userDefinedStyleTrayArea ? g_settings.userDefinedTrayIconSize : image.ActualWidth();
+//    if (targetImageSize <= 1) {
+//      continue;
+//    }
+//    auto currentIconAppName = notifyItemIcon.GetValue(winrt::Windows::UI::Xaml::Automation::AutomationProperties::NameProperty());
+//    const std::wstring currentIconAppNameStr = winrt::unbox_value<winrt::hstring>(currentIconAppName).c_str();
+//    if (currentIconAppNameStr.empty()) continue;
+//    for (const auto& [iconName, iconPath] : g_trayIcons) {
+//      if (RegexMatchInsensitive(currentIconAppNameStr, iconName)) {
+//        SetImageFromFileAsync(imageCtrl, iconPath, targetImageSize, true);
+//        break;
+//      }
+//    }
   }
 }
 
 double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount) {
+  const float tbHeightFloat = static_cast<float>(g_settings.userDefinedTaskbarHeight);
   auto userDefinedTaskButtonCornerRadius = std::to_wstring(g_settings.userDefinedTaskButtonCornerRadius);
   auto userDefinedTaskbarIconSize = std::to_wstring(g_settings.userDefinedTaskbarIconSize);
   double totalWidth = 0.0;
@@ -165,13 +153,25 @@ double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount)
           iconElementChild.Height(g_settings.userDefinedTaskbarIconSize);
 
           auto currentIconAppName = child.GetValue(winrt::Windows::UI::Xaml::Automation::AutomationProperties::NameProperty());
-          auto currentIconAppNameStr = winrt::unbox_value<winrt::hstring>(currentIconAppName);
-          //   Wh_Log(L"bbwi: %s", currentIconAppNameStr.c_str());
+          const std::wstring currentIconAppNameStr = winrt::unbox_value<winrt::hstring>(currentIconAppName).c_str();
 
-          if (g_unloading) {
-            iconElementChild.Tag(nullptr);
-          } else {
-            UpdateIcons(iconElementChild, currentIconAppNameStr);
+          // Wh_Log(L"bbwi: %s", currentIconAppNameStr);
+          SetDividerForElement(child, tbHeightFloat, false);
+          if (!currentIconAppNameStr.empty()) {
+            for (const auto& pat : g_settings.userDefinedDividedAppNames) {
+              if (RegexMatchInsensitive(currentIconAppNameStr, pat)) {
+                SetDividerForElement(child, tbHeightFloat, true);
+                break;
+              }
+            }
+//            if (auto imageControl = iconElementChild.try_as<winrt::Windows::UI::Xaml::Controls::Image>()) {
+//              for (const auto& [iconName, iconPath] : g_taskbarIcons) {
+//                if (RegexMatchInsensitive(currentIconAppNameStr, iconName)) {
+//                  SetImageFromFileAsync(imageControl, iconPath, g_settings.userDefinedTaskbarButtonSize, false);
+//                  break;
+//                }
+//              }
+//            }
           }
         }
       }
@@ -185,18 +185,6 @@ double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount)
       }
       continue;
     }
-
-    // auto firstChild = EnumChildElements(child, [](auto) { return true; });
-    // if(firstChild){
-    // auto bgElementChild = FindChildByClassName(firstChild, L"Windows.UI.Xaml.Controls.Border");
-    // if(bgElementChild){
-    //     SetElementPropertyFromString(bgElementChild, L"Windows.UI.Xaml.Controls.Border",L"Background",  L"<AcrylicBrush TintColor=\"{ThemeResource CardStrokeColorDefaultSolid}\" TintOpacity=\"0\" TintLuminosityOpacity=\"0\" Opacity=\"0.5\"/>",
-    //                                  true);
-
-    //                                     SetElementPropertyFromString(bgElementChild, L"Windows.UI.Xaml.Controls.Border",L"BorderThickness",  L"2,2,2,2");
-
-    // }
-    // }
 
     totalWidth += rect.Width;
     childrenCount++;
@@ -327,7 +315,7 @@ void UpdateGlobalSettings() {
   g_settings.borderColorG = g;
   g_settings.borderColorB = b;
 
-  //  g_icon_scanner.onSettingsChanged(L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\MyDockFinder\\png", L"C:\\Program Files (x86)\\Steam\\steamapps\\common\\MyDockFinder\\png");
+  g_settings.userDefinedDividedAppNames = SplitAndTrim(Wh_GetStringSetting(L"DividedAppNames"));
 }
 bool HasInvalidSettings() {
   if (g_settings.userDefinedTrayTaskGap < 0) return true;
@@ -389,21 +377,39 @@ void LogAllSettings() {
   Wh_Log(L"setting %d %s", g_settings.borderColorB, L"borderColorB");
 }
 
-#include <chrono>
+struct TaskbarState {
+  std::chrono::steady_clock::time_point lastApplyStyleTime{};
+  struct Data {
+    int childrenCount;
+    int rightMostEdge;
+    unsigned int childrenWidth;
+  } lastTaskbarData{};
+  unsigned int lastChildrenWidthTaskbar{0};
+  unsigned int lastTrayFrameWidth{0};
+  float lastTargetWidth{0};
+  float lastTargetOffsetX{0};
+  float lastTargetOffsetY{0};
+  float initOffsetX{-1};
+  bool wasOverflowing{false};
+};
 
-std::chrono::steady_clock::time_point g_lastApplyStyleTime{};
+static std::unordered_map<size_t, TaskbarState> g_taskbarStates;
 
-bool ApplyStyle(FrameworkElement xamlRootContent) {
-  g_sheduled_low_priority_update = false;
+bool ApplyStyle(FrameworkElement const& xamlRootContent) {
+  if (!xamlRootContent) return false;
+
+  size_t key = reinterpret_cast<size_t>(winrt::get_abi(xamlRootContent));
+  auto& state = g_taskbarStates[key];
+
+  Wh_Log(L"ApplyStyle on key %zu", key);
+
+  g_scheduled_low_priority_update = false;
 
   auto now = std::chrono::steady_clock::now();
-  if (now - g_lastApplyStyleTime < std::chrono::milliseconds(200)) {
+  if (now - state.lastApplyStyleTime < std::chrono::milliseconds(200)) {
     return true;
   }
-
-  Wh_Log(L"ApplyStyle");
-
-  g_lastApplyStyleTime = now;
+  state.lastApplyStyleTime = now;
 
   if (!xamlRootContent) return false;
 
@@ -448,7 +454,9 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
 
   auto widgetElement = FindChildByClassName(taskbarFrameRepeater, L"Taskbar.AugmentedEntryPointButton");
   bool widgetPresent = widgetElement != nullptr && winrt::unbox_value<bool>(widgetElement.GetValue(UIElement::CanBeScrollAnchorProperty()));
-  auto widgetElementWidth = widgetPresent ? widgetElement.ActualWidth() : 0;
+
+  auto widgetMainView=widgetPresent && widgetElement? FindChildByName(widgetElement,L"ExperienceToggleButtonRootPanel"):widgetElement;
+  auto widgetElementWidth = widgetPresent && widgetMainView? widgetMainView.ActualWidth() : 0;
 
   if (widgetPresent && widgetElementWidth <= 0) {
     Wh_Log(L"Error: widgetPresent && widgetElementWidth<=0");
@@ -490,13 +498,13 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
   signed int rightMostEdgeTaskbar = static_cast<signed int>((rootWidth / 2.0) + (childrenWidthTaskbarDbl / 2.0));
   unsigned int childrenWidthTaskbar = static_cast<unsigned int>(childrenWidthTaskbarDbl);
 
-  if (childrenCountTaskbar < 10) {
+  if (childrenCountTaskbar < 1) {
     Wh_Log(L"Error: childrenCountTaskbar < 1");
     return false;
   }
 
   if (childrenWidthTaskbar <= 10) {
-    Wh_Log(L"Error: childrenWidthTaskbar <= 1");
+    Wh_Log(L"Error: childrenWidthTaskbar <= 10");
     return false;
   }
 
@@ -504,14 +512,18 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
     Wh_Log(L"Error: rightMostEdgeTaskbar < 0");
     return false;
   }
+  bool rightMostEdgeChangedTaskbar = (state.lastTaskbarData.rightMostEdge != rightMostEdgeTaskbar);
 
-  bool rightMostEdgeChangedTaskbar = (g_lastTaskbarData.rightMostEdge != rightMostEdgeTaskbar);
-
-  if (!isOverflowing && (rightMostEdgeChangedTaskbar || g_lastTaskbarData.rightMostEdge == 0.0)) {
-    g_lastTaskbarData.childrenCount = childrenCountTaskbar;
-    g_lastTaskbarData.rightMostEdge = rightMostEdgeTaskbar;
-    g_lastTaskbarData.childrenWidth = childrenWidthTaskbar;
+  if (!isOverflowing && (rightMostEdgeChangedTaskbar || state.lastTaskbarData.rightMostEdge == 0.0)) {
+    state.lastTaskbarData.childrenCount = childrenCountTaskbar;
+    state.lastTaskbarData.rightMostEdge = rightMostEdgeTaskbar;
+    state.lastTaskbarData.childrenWidth = childrenWidthTaskbar;
   }
+
+trayFrame.Clip(nullptr);
+if (trayFrame.GetValue(FrameworkElement::HorizontalAlignmentProperty()).as<winrt::Windows::Foundation::IReference<HorizontalAlignment>>().Value() == HorizontalAlignment::Center){
+    trayFrame.SetValue(FrameworkElement::HorizontalAlignmentProperty(), winrt::box_value(HorizontalAlignment::Right));
+}
 
   int childrenCountTray = 0;
   double trayFrameWidthDbl = CalculateValidChildrenWidth(systemTrayFrameGrid, childrenCountTray);
@@ -554,16 +566,16 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
   }
   float newXOffsetTray = centeredTray + (childrenWidthTaskbar / 2.0f) + trayGapPlusExtras;
   // tray animations
-  auto trayVisual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(trayFrame);
+  auto systemTrayFrameGridVisual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(systemTrayFrameGrid);
 
-  if (!trayVisual) {
-    Wh_Log(L"Error: !trayVisual");
+  if (!systemTrayFrameGridVisual) {
+    Wh_Log(L"Error: !SystemTrayFrameGridVisual");
     return false;
   }
 
-  auto originalOffset = trayVisual.Offset();
-  if (g_initOffsetX == -1) {
-    g_initOffsetX = originalOffset.x;
+  auto originalOffset = systemTrayFrameGridVisual.Offset();
+  if (state.initOffsetX == -1) {
+    state.initOffsetX = originalOffset.x;
   }
 
   auto taskbarFrameRepeaterVisual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(taskbarFrameRepeater);
@@ -575,23 +587,23 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
   float targetTaskFrameOffsetX = newXOffsetTray - rightMostEdgeTaskbar - trayGapPlusExtras;
 
   // 5 pixels tolerance
-  if (!invalidateLayoutRequest && !g_unloading && abs(newXOffsetTray - trayVisual.Offset().x) <= 5 && childrenWidthTaskbar == g_lastChildrenWidthTaskbar && trayFrameWidth == g_lastTrayFrameWidth &&
+  if (!invalidateLayoutRequest && !g_unloading && abs(newXOffsetTray - systemTrayFrameGridVisual.Offset().x) <= 5 && childrenWidthTaskbar == state.lastChildrenWidthTaskbar && trayFrameWidth == state.lastTrayFrameWidth &&
       abs(targetTaskFrameOffsetX - taskbarFrameRepeaterVisual.Offset().x) <= 5) {
-    Wh_Log(L"newXOffsetTray is within 5 pixels of trayVisual offset %f", trayVisual.Offset().x);
-    Wh_Log(L"childrenWidthTaskbar and trayFrameWidth didn't change: %d, %d", childrenWidthTaskbar, g_lastTrayFrameWidth);
+    Wh_Log(L"newXOffsetTray is within 5 pixels of systemTrayFrameGridVisual offset %f", systemTrayFrameGridVisual.Offset().x);
+    Wh_Log(L"childrenWidthTaskbar and trayFrameWidth didn't change: %d, %d", childrenWidthTaskbar, state.lastTrayFrameWidth);
     return true;
   }
 
   if (childrenWidthTaskbar < 1) {
-    g_lastChildrenWidthTaskbar = 1;
+    state.lastChildrenWidthTaskbar = 1;
   } else {
-    g_lastChildrenWidthTaskbar = static_cast<unsigned int>(childrenWidthTaskbar);
+    state.lastChildrenWidthTaskbar = static_cast<unsigned int>(childrenWidthTaskbar);
   }
 
   if (trayFrameWidth < 1) {
-    g_lastTrayFrameWidth = 1;
+    state.lastTrayFrameWidth = 1;
   } else {
-    g_lastTrayFrameWidth = static_cast<unsigned int>(trayFrameWidth);
+    state.lastTrayFrameWidth = static_cast<unsigned int>(trayFrameWidth);
   }
 
   signed int userDefinedTaskbarOffsetY = (g_settings.userDefinedFlatTaskbarBottomCorners || g_settings.userDefinedFullWidthTaskbarBackground) ? 0 : g_settings.userDefinedTaskbarOffsetY;
@@ -617,9 +629,6 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
       Wh_Log(L"Invalid size detected! Panel Height");
       return false;
     }
-
-    taskFrame.SetValue(FrameworkElement::WidthProperty(), winrt::box_value(std::numeric_limits<double>::quiet_NaN()));
-    trayFrame.SetValue(FrameworkElement::HorizontalAlignmentProperty(), winrt::box_value(HorizontalAlignment::Center));
 
     trayFrame.Height(g_settings.userDefinedTaskbarHeight);
     trayFrame.MaxHeight(g_settings.userDefinedTaskbarHeight);
@@ -647,34 +656,42 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
 
   auto taskbarVisual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(taskbarFrameRepeater);
 
-  auto trayVisualCompositor = trayVisual.Compositor();
+  auto trayVisualCompositor = systemTrayFrameGridVisual.Compositor();
   if (trayVisualCompositor) {
-    float targetOffsetXTray = (g_unloading ? (float)g_initOffsetX : static_cast<float>(newXOffsetTray));
+    float targetOffsetXTray = (g_unloading ? (float)state.initOffsetX : static_cast<float>(rightMostEdgeTaskbar+targetTaskFrameOffsetX - (rootWidth - trayFrameWidth)));
     auto trayAnimation = trayVisualCompositor.CreateVector3KeyFrameAnimation();
 
-    trayAnimation.InsertKeyFrame(1.0f, winrt::Windows::Foundation::Numerics::float3{targetOffsetXTray, taskbarVisual.Offset().y, taskbarVisual.Offset().z});
+    trayAnimation.InsertKeyFrame(1.0f, winrt::Windows::Foundation::Numerics::float3{targetOffsetXTray, systemTrayFrameGridVisual.Offset().y, systemTrayFrameGridVisual.Offset().z});
     if (movingInwards) {
       trayAnimation.DelayTime(winrt::Windows::Foundation::TimeSpan(std::chrono::milliseconds(childrenCountTaskbar * 4)));
     }
 
-    trayVisual.StartAnimation(L"Offset", trayAnimation);
+    systemTrayFrameGridVisual.StartAnimation(L"Offset", trayAnimation);
   }
 
-  if (widgetPresent) {
-    float centered_widget = widgetElementVisibleWidth + ((rootWidth - widgetElementWidth) / 2.0f);
+  if (widgetPresent && widgetMainView) {
+    float centered_widget =  ((rootWidth - widgetElementVisibleWidth) / 2.0f);
 
     if (centered_widget <= 0) {
       Wh_Log(L"Error: centered_widget<=0");
       return false;
     }
-    auto widgetVisual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(widgetElement);
+    if(widgetElement){
+    auto widgetVisualParent = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(widgetElement);
+    if(widgetVisualParent && widgetVisualParent.Offset().x!=0.0f){
+    widgetVisualParent.Offset({0.0f,widgetVisualParent.Offset().y,widgetVisualParent.Offset().z});
+    }
+    }
+
+
+    auto widgetVisual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(widgetMainView);
     if (widgetVisual) {
       auto compositorWidget = widgetVisual.Compositor();
       if (compositorWidget) {
-        float targetOffsetXWidget = static_cast<float>(centered_widget + (childrenWidthTaskbar / 2.0f) - (widgetElementWidth - widgetElementVisibleWidth)) + g_settings.userDefinedTrayTaskGap;
+        float targetOffsetXWidget = static_cast<float>(rightMostEdgeTaskbar+g_settings.userDefinedTrayTaskGap) ;
         auto widgetOffsetAnimation = compositorWidget.CreateVector3KeyFrameAnimation();
 
-        widgetOffsetAnimation.InsertKeyFrame(1.0f, winrt::Windows::Foundation::Numerics::float3{targetOffsetXWidget, static_cast<float>(abs(g_settings.userDefinedTaskbarHeight - widgetElementVisibleHeight)), taskbarVisual.Offset().z});
+        widgetOffsetAnimation.InsertKeyFrame(1.0f, winrt::Windows::Foundation::Numerics::float3{static_cast<float>(targetOffsetXWidget), static_cast<float>(abs(g_settings.userDefinedTaskbarHeight - widgetElementVisibleHeight)), taskbarVisual.Offset().z});
         if (movingInwards) {
           widgetOffsetAnimation.DelayTime(winrt::Windows::Foundation::TimeSpan(std::chrono::milliseconds(childrenCountTaskbar * 4)));
         }
@@ -684,10 +701,10 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
   }
 
   // borders and corners
-  if (g_lastTargetWidth <= 10) {
-    g_lastTargetWidth = static_cast<float>(rootWidth);
+  if (state.lastTargetWidth <= 10) {
+    state.lastTargetWidth = static_cast<float>(rootWidth);
 
-    if (g_lastTargetWidth <= 0) {
+    if (state.lastTargetWidth <= 0) {
       return false;
     }
   }
@@ -709,8 +726,15 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
     return false;
   }
   ProcessStackPanelChildren(stackPanel, clipHeight);
-  if (widgetElement) {
-    SetDividerForElement(widgetElement, clipHeight, widgetPresent && g_settings.userDefinedTrayAreaDivider);
+  auto trayOverflowArrowNotifyIconStack = FindChildByName(systemTrayFrameGrid, L"NotifyIconStack");
+  if (trayOverflowArrowNotifyIconStack) {
+    SetDividerForElement(trayOverflowArrowNotifyIconStack, clipHeight, g_settings.userDefinedTrayAreaDivider);
+  } else {
+    SetDividerForElement(stackPanel, clipHeight, g_settings.userDefinedTrayAreaDivider);
+  }
+
+  if (widgetPresent && widgetElementInnerChild) {
+    SetDividerForElement(widgetElementInnerChild, clipHeight, widgetPresent && g_settings.userDefinedTrayAreaDivider);
   }
 
   if (!taskbarBackground) return false;
@@ -720,12 +744,18 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
     taskbarStroke.Opacity(g_unloading ? 1.0 : 0.0);
   }
 
+  auto screenEdgeStroke = FindChildByName(rootGridTaskBar, L"ScreenEdgeStroke");
+  if (screenEdgeStroke) {
+    screenEdgeStroke.Opacity(g_unloading ? 1.0 : 0.0);
+  }
+
   auto userDefinedTaskbarBackgroundLuminosity = std::to_wstring(g_settings.userDefinedTaskbarBackgroundLuminosity / 100.0f);
   auto userDefinedTaskbarBackgroundOpacity = std::to_wstring(g_settings.userDefinedTaskbarBackgroundOpacity / 100.0f);
   auto userDefinedTaskbarBackgroundTint = std::to_wstring(g_settings.userDefinedTaskbarBackgroundTint / 100.0f);
   SetElementPropertyFromString(backgroundFillChild, L"Windows.UI.Xaml.Shapes.Rectangle", L"Fill",
-                               L"<AcrylicBrush TintColor=\"{ThemeResource CardStrokeColorDefaultSolid}\" TintOpacity=\"" + userDefinedTaskbarBackgroundTint + L"\" TintLuminosityOpacity=\"" + userDefinedTaskbarBackgroundLuminosity + L"\" Opacity=\"" +
-                                   userDefinedTaskbarBackgroundOpacity + L"\"/>",
+                               L"<AcrylicBrush TintColor=\"{ThemeResource "
+                               L"CardStrokeColorDefaultSolid}\" TintOpacity=\"" +
+                                   userDefinedTaskbarBackgroundTint + L"\" TintLuminosityOpacity=\"" + userDefinedTaskbarBackgroundLuminosity + L"\" Opacity=\"" + userDefinedTaskbarBackgroundOpacity + L"\"/>",
                                true);
 
   auto backgroundFillVisual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(backgroundFillChild);
@@ -738,11 +768,11 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
       auto borderGeometry = compositorTaskBackground.CreateRoundedRectangleGeometry();
       borderGeometry.CornerRadius({g_settings.userDefinedTaskbarCornerRadius, g_settings.userDefinedTaskbarCornerRadius});
 
-      roundedRect.Size({!g_settings.userDefinedFullWidthTaskbarBackground ? g_lastTargetWidth : targetWidthRect, clipHeight});
+      roundedRect.Size({!g_settings.userDefinedFullWidthTaskbarBackground ? state.lastTargetWidth : targetWidthRect, clipHeight});
       borderGeometry.Offset({static_cast<float>(g_settings.userDefinedTaskbarBorderThickness / 2.0f), static_cast<float>(g_settings.userDefinedTaskbarBorderThickness / 2.0f)});
 
       auto shapeVisualBorderControl = compositorTaskBackground.CreateShapeVisual();
-      shapeVisualBorderControl.Size({!g_settings.userDefinedFullWidthTaskbarBackground ? g_lastTargetWidth : targetWidthRect, clipHeight});
+      shapeVisualBorderControl.Size({!g_settings.userDefinedFullWidthTaskbarBackground ? state.lastTargetWidth : targetWidthRect, clipHeight});
 
       auto geometricClip = compositorTaskBackground.CreateGeometricClip(roundedRect);
       auto borderShape = compositorTaskBackground.CreateSpriteShape(borderGeometry);
@@ -765,11 +795,11 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
         // size animation
 
         auto sizeAnimationRect = compositorTaskBackground.CreateVector2KeyFrameAnimation();
-        sizeAnimationRect.InsertKeyFrame(0.0f, {g_lastTargetWidth, clipHeight});
+        sizeAnimationRect.InsertKeyFrame(0.0f, {state.lastTargetWidth, clipHeight});
         sizeAnimationRect.InsertKeyFrame(1.0f, {targetWidthRect, clipHeight});
 
         auto sizeAnimationBorderGeometry = compositorTaskBackground.CreateVector2KeyFrameAnimation();
-        sizeAnimationBorderGeometry.InsertKeyFrame(0.0f, {g_lastTargetWidth - userDefinedTaskbarBorderThicknessFloat, clipHeight - userDefinedTaskbarBorderThicknessFloat});
+        sizeAnimationBorderGeometry.InsertKeyFrame(0.0f, {state.lastTargetWidth - userDefinedTaskbarBorderThicknessFloat, clipHeight - userDefinedTaskbarBorderThicknessFloat});
         sizeAnimationBorderGeometry.InsertKeyFrame(1.0f, {targetWidthRect - userDefinedTaskbarBorderThicknessFloat, clipHeight - userDefinedTaskbarBorderThicknessFloat});
 
         roundedRect.StartAnimation(L"Size", sizeAnimationRect);
@@ -778,33 +808,33 @@ bool ApplyStyle(FrameworkElement xamlRootContent) {
 
         //   // centering the clip animation
 
-        roundedRect.Offset({g_lastTargetOffsetX, g_lastTargetOffsetY});
-        shapeVisualBorderControl.Offset({g_lastTargetOffsetX, g_lastTargetOffsetY, 0.0f});
+        roundedRect.Offset({state.lastTargetOffsetX, state.lastTargetOffsetY});
+        shapeVisualBorderControl.Offset({state.lastTargetOffsetX, state.lastTargetOffsetY, 0.0f});
 
         auto offsetAnimationRect = compositorTaskBackground.CreateVector2KeyFrameAnimation();
-        offsetAnimationRect.InsertKeyFrame(0.0f, {g_lastTargetOffsetX, g_lastTargetOffsetY});
+        offsetAnimationRect.InsertKeyFrame(0.0f, {state.lastTargetOffsetX, state.lastTargetOffsetY});
         offsetAnimationRect.InsertKeyFrame(1.0f, {offsetXRect, newOffsetYRect});
 
         auto offsetAnimationRect3V = compositorTaskBackground.CreateVector3KeyFrameAnimation();
-        offsetAnimationRect3V.InsertKeyFrame(0.0f, {g_lastTargetOffsetX, g_lastTargetOffsetY, 0.0f});
+        offsetAnimationRect3V.InsertKeyFrame(0.0f, {state.lastTargetOffsetX, state.lastTargetOffsetY, 0.0f});
         offsetAnimationRect3V.InsertKeyFrame(1.0f, {offsetXRect, newOffsetYRect, 0.0f});
 
         roundedRect.StartAnimation(L"Offset", offsetAnimationRect);
         shapeVisualBorderControl.StartAnimation(L"Offset", offsetAnimationRect3V);
-        g_lastTargetOffsetX = offsetXRect;
-        g_lastTargetOffsetY = newOffsetYRect;
+        state.lastTargetOffsetX = offsetXRect;
+        state.lastTargetOffsetY = newOffsetYRect;
       } else {
-        g_lastTargetOffsetX = 0;
-        g_lastTargetOffsetY = 0;
-        roundedRect.Offset({g_lastTargetOffsetX, g_lastTargetOffsetY});
-        shapeVisualBorderControl.Offset({g_lastTargetOffsetX, g_lastTargetOffsetY, 0.0f});
+        state.lastTargetOffsetX = 0;
+        state.lastTargetOffsetY = 0;
+        roundedRect.Offset({state.lastTargetOffsetX, state.lastTargetOffsetY});
+        shapeVisualBorderControl.Offset({state.lastTargetOffsetX, state.lastTargetOffsetY, 0.0f});
       }
     }
   }
 
-  g_wasOverflowing = isOverflowing;
-  g_lastTargetWidth = targetWidthRect;
-
+  state.wasOverflowing = isOverflowing;
+  state.lastTargetWidth = targetWidthRect;
+ g_invalidateCustomIcons = false;
   return true;
 }
 
@@ -822,13 +852,17 @@ void RefreshSettings() {
 }
 
 void ResetGlobalVars() {
-  g_initOffsetX = -1;
   g_invalidateDimensions = true;
+ g_invalidateCustomIcons = true;
 
-  g_lastTaskbarData.childrenCount = 0;
-  g_lastTaskbarData.rightMostEdge = 0.0;
-  g_lastTaskbarData.childrenWidth = 0.0;
-  g_wasOverflowing = false;
+  for (auto& [key, state] : g_taskbarStates) {
+    state.lastTaskbarData.childrenCount = 0;
+    state.lastTaskbarData.rightMostEdge = 0;
+    // state.lastTaskbarData.childrenWidth = 0;
+    state.lastChildrenWidthTaskbar = 0;
+    // state.lastTrayFrameWidth = 0;
+    state.wasOverflowing = false;
+  }
 }
 
 void Wh_ModSettingsChanged() {
@@ -867,15 +901,24 @@ void Wh_ModAfterInit() {
   Wh_ModAfterInitTBIconSize();
   HWND hTaskbarWnd = GetTaskbarWnd();
   if (hTaskbarWnd) {
+    Wh_ModSettingsChanged();
     ApplySettings(hTaskbarWnd);
+    Wh_ModSettingsChanged();
+    ApplySettingsDebounced(1000);
   }
-  Wh_ModSettingsChanged();
+
+//  const std::wstring customTaskbarIconsDir = Wh_GetStringSetting(L"CustomTaskbarIconsDir");
+//  const std::wstring customTrayIconsDir = Wh_GetStringSetting(L"CustomTrayIconsDir");
+  // if (!customTaskbarIconsDir.empty() || !customTrayIconsDir.empty()) {
+  //   InitializeWatchers(customTaskbarIconsDir,customTrayIconsDir);
+  // }
 }
 
 void Wh_ModBeforeUninit() {
   g_unloading = true;
   Wh_ModBeforeUninitTBIconSize();
   ApplySettingsFromTaskbarThread();
+//  CleanupWatchers();
 }
 
 void Wh_ModUninit() {
