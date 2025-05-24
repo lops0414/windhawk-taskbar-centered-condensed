@@ -111,7 +111,10 @@ class TaskbarIconSizeMod(URLProcessor):
         content = re.sub(r'Wh_GetIntSetting\(L\"IconSize\"\)', 'Wh_GetIntSetting(L"TaskbarIconSize")', content, flags=re.DOTALL)
         content = re.sub(r'Wh_GetIntSetting\(L\"TaskbarButtonWidth\"\)', 'Wh_GetIntSetting(L"TaskbarButtonSize")', content, flags=re.DOTALL)
 
-        content = re.sub(r'STDAPI GetDpiForMonitor', read_file(os.path.join(mod_parts_dir, "taskbar-states.cpp")) + """
+        content = re.sub(r'STDAPI GetDpiForMonitor',
+                         read_file(os.path.join(mod_parts_dir, "taskbar-states.cpp")) + "\n" +
+                         read_file(os.path.join(mod_parts_dir, "g_settings.cpp")) + "\n" +
+                         """
 std::wstring GetMonitorName(HMONITOR monitor) {
     MONITORINFOEX monitorInfo = {};
     monitorInfo.cbSize = sizeof(MONITORINFOEX);
@@ -169,7 +172,9 @@ class StartButtonPosition(URLProcessor):
 
         content = re.sub(r"HRESULT WINAPI IUIElement_Arrange_Hook", "HRESULT WINAPI IUIElement_Arrange_Hook_" + self.name, content, flags=re.DOTALL)
         content = re.sub(r" cx = cxNew;", " cx = g_lastStartButtonX;", content, flags=re.MULTILINE | re.DOTALL)
-        content = re.sub(r"std::wstring processFileName = GetProcessFileName\(processId\);", "TCHAR className[256];GetClassName(hwnd, className, 256);std::wstring windowClassName(className);\nstd::wstring processFileName = GetProcessFileName(processId);", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"std::wstring processFileName = GetProcessFileName\(processId\);",
+                         "TCHAR className[256];GetClassName(hwnd, className, 256);std::wstring windowClassName(className);\nstd::wstring processFileName = GetProcessFileName(processId);\nWh_Log(L\"process: %s, windowClassName: %s\",processFileName.c_str(),windowClassName.c_str());", content,
+                         flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"SearchHost,", "SearchHost,ShellExperienceHost,ShellHost,", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"target = Target::SearchHost;\s+}", """target = Target::SearchHost;
     }else if (_wcsicmp(processFileName.c_str(), L"ShellExperienceHost.exe") == 0) {
@@ -193,38 +198,61 @@ class StartButtonPosition(URLProcessor):
     float absRootWidth = taskbarState.lastRootWidth * dpiScale;
     float absTargetWidth = taskbarState.lastTargetWidth * dpiScale;
     
+    Wh_Log(L"original: taskbarState.lastRightMostEdgeTaskbar: %f, g_lastStartButtonX: %f g_lastRootWidth %f cx: %d, x:%d; target:%d g_lastTargetWidth: %f, absStartX: %f; absRootWidth: %f; absTargetWidth: %f",
+       taskbarState.lastRightMostEdgeTaskbar,
+      taskbarState.lastStartButtonX,
+      taskbarState.lastRootWidth,
+      cx,
+      x,
+      target,
+      taskbarState.lastTargetWidth,
+      absStartX,
+      absRootWidth,
+      absTargetWidth);
+      
+    if(target == Target::ShellExperienceHost && targetRect.right<(absRootWidth-cx)){
+        return original();
+    }
     if (target == Target::StartMenu) {
     g_lastRecordedStartMenuWidth = static_cast<int>(Wh_GetIntValue(L"lastRecordedStartMenuWidth", g_lastRecordedStartMenuWidth) * dpiScale);
       if (g_settings_startbuttonposition.startMenuOnTheLeft && !g_unloading) {
         g_startMenuWnd = hwnd;
         g_startMenuOriginalWidth = cx;
+        x = static_cast<int>(absRootWidth / 2.0f - absStartX - absTargetWidth+ (g_settings.userDefinedAlignFlyoutInner?g_lastRecordedStartMenuWidth/2.0f : 0.0f));
+        x = std::min(0, std::max(static_cast<int>(((-absRootWidth + g_lastRecordedStartMenuWidth) / 2.0f) + (12 * dpiScale)), x));
       } else {
         if (g_startMenuOriginalWidth) {
           cx = g_startMenuOriginalWidth;
         }
         g_startMenuWnd = nullptr;
         g_startMenuOriginalWidth = 0;
+        x = 0;  
       }
-      x = static_cast<int>(absRootWidth / 2.0f - absStartX - absTargetWidth);  
-      x = std::min(0, std::max(static_cast<int>(((-absRootWidth + g_lastRecordedStartMenuWidth) / 2.0f) + 12 * dpiScale), x));
+    
     } else if (target == Target::SearchHost) {
       if (g_settings_startbuttonposition.startMenuOnTheLeft && !g_unloading) {
         g_searchMenuWnd = hwnd;
         g_searchMenuOriginalX = x;
+        x = static_cast<int>(absStartX - (g_settings.userDefinedAlignFlyoutInner? ( 12 * dpiScale) :( cx / 2.0f)));
+        x = std::max(0, std::min(x, static_cast<int>(absRootWidth - cx)));
       } else {
         if (!g_searchMenuOriginalX) {
           return original();
         }
+        x = g_searchMenuOriginalX;
         g_searchMenuWnd = nullptr;
         g_searchMenuOriginalX = 0;
       }
-      x = static_cast<int>(absStartX - cx / 2.0f);
-      x = std::max(0, std::min(x, static_cast<int>(absRootWidth - cx)));
+
     } else if (target == Target::ShellExperienceHost) {
-        if(g_settings_startbuttonposition.startMenuOnTheLeft && !g_unloading){
-            x = static_cast<int>(absStartX + absTargetWidth - cx / 2.0f);
-            x = std::max(0, std::min(x, static_cast<int>(absRootWidth - cx)));
-        }else{
+        if ((x + (cx / 2.0)) < ((taskbarState.lastRightMostEdgeTaskbar * dpiScale))) {
+          return original();
+        }
+        
+        if (g_settings_startbuttonposition.startMenuOnTheLeft && !g_unloading) {
+          x = static_cast<int>(absStartX + absTargetWidth -(g_settings.userDefinedAlignFlyoutInner? (cx-(12 * dpiScale)) :( cx / 2.0f)));
+          x = std::max(0, std::min(x, static_cast<int>(absRootWidth - cx)));
+        } else {
           x = static_cast<int>(absRootWidth - cx);
         }
     }
