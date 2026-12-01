@@ -207,17 +207,22 @@ Huge thanks to these awesome developers who made this mod possible -- your contr
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////
 #include <windhawk_utils.h>
+
 #undef GetCurrentTime
+
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+
 #include <atomic>
 #include <functional>
 #include <limits>
 #include <optional>
 #include <regex>
+
 using namespace winrt::Windows::UI::Xaml;
+
 struct {
     int taskbarHeight;
     int iconSize;
@@ -225,12 +230,14 @@ struct {
     int iconSizeSmall;
     int taskbarButtonWidthSmall;
 } g_settings_tbiconsize;
+
 std::atomic<bool> g_taskbarViewDllLoadedTBIconSize;
 std::atomic<bool> g_searchUxUiDllLoaded;
 std::atomic<bool> g_applyingSettings;
 std::atomic<bool> g_pendingMeasureOverride;
 std::atomic<bool> g_unloading;
 std::atomic<int> g_hookCallCounter;
+
 bool g_hasDynamicIconScaling;
 bool g_smallIconSize;
 int g_originalTaskbarHeight;
@@ -239,7 +246,9 @@ std::atomic<DWORD> g_shellIconLoaderV2_LoadAsyncIcon__ResumeCoro_ThreadId;
 bool g_inSystemTrayController_UpdateFrameSize;
 bool g_taskbarButtonWidthCustomized;
 bool g_inAugmentedEntryPointButton_UpdateButtonPadding;
+
 double* double_48_value_Original;
+
 WINUSERAPI UINT WINAPI GetDpiForWindow(HWND hwnd);
 typedef enum MONITOR_DPI_TYPE {
     MDT_EFFECTIVE_DPI = 0,
@@ -247,7 +256,8 @@ typedef enum MONITOR_DPI_TYPE {
     MDT_RAW_DPI = 2,
     MDT_DEFAULT = MDT_EFFECTIVE_DPI
 } MONITOR_DPI_TYPE;
-        struct TaskbarState {
+
+struct TaskbarState {
   std::chrono::steady_clock::time_point lastApplyStyleTime{};
   struct Data {
     int childrenCount;
@@ -269,7 +279,8 @@ typedef enum MONITOR_DPI_TYPE {
   int lastRightMostEdgeTray{0};
 };
 static std::unordered_map<std::wstring, TaskbarState> g_taskbarStates;
-        struct {
+
+struct {
   int userDefinedTrayTaskGap;
   int userDefinedTaskbarBackgroundHorizontalPadding;
   unsigned int userDefinedTaskbarOffsetY;
@@ -299,13 +310,15 @@ static std::unordered_map<std::wstring, TaskbarState> g_taskbarStates;
   float userDefinedAppsDividerVerticalScale{0.7};
   bool userDefinedDividerLeftAligned=false;
 } g_settings;
-        void ApplySettingsDebounced(int delayMs);
+
+void ApplySettingsDebounced(int delayMs);
 void ApplySettingsDebounced();
 void ApplySettingsFromTaskbarThreadIfRequired();
 bool g_invalidateDimensions =true;
 int g_lastRecordedStartMenuWidth=670;
 std::atomic<bool> g_already_requested_debounce_initializing = false;
 STDAPI GetDpiForMonitor(HMONITOR hmonitor, MONITOR_DPI_TYPE dpiType, UINT* dpiX, UINT* dpiY);
+
 #include <Windows.h>
 bool IsStartMenuOrbLeftAligned() {
     DWORD value = 0;
@@ -323,6 +336,7 @@ bool IsStartMenuOrbLeftAligned() {
     }
     return false;
 }
+
         std::wstring GetMonitorName(HMONITOR monitor) {
             MONITORINFOEX monitorInfo = {};
             monitorInfo.cbSize = sizeof(MONITORINFOEX);
@@ -335,10 +349,13 @@ bool IsStartMenuOrbLeftAligned() {
             HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             return GetMonitorName(monitor);
         }
-        STDAPI GetDpiForMonitor(HMONITOR hmonitor,
+
+
+STDAPI GetDpiForMonitor(HMONITOR hmonitor,
                         MONITOR_DPI_TYPE dpiType,
                         UINT* dpiX,
                         UINT* dpiY);
+
 size_t OffsetFromAssemblyRegex(void* func,
                                size_t defValue,
                                std::regex regex,
@@ -349,25 +366,32 @@ size_t OffsetFromAssemblyRegex(void* func,
         if (!Wh_Disasm(p, &result)) {
             break;
         }
+
         p += result.length;
+
         std::string_view s = result.text;
         if (s == "ret") {
             break;
         }
+
         std::match_results<std::string_view::const_iterator> match;
         if (std::regex_match(s.begin(), s.end(), match, regex)) {
+            // Wh_Log(L"%S", result.text);
             return std::stoull(match[1], nullptr, 16);
         }
     }
+
     Wh_Log(L"Failed for %p", func);
     return defValue;
 }
+
 std::optional<bool> IsOsFeatureEnabled(UINT32 featureId) {
     enum FEATURE_ENABLED_STATE {
         FEATURE_ENABLED_STATE_DEFAULT = 0,
         FEATURE_ENABLED_STATE_DISABLED = 1,
         FEATURE_ENABLED_STATE_ENABLED = 2,
     };
+
 #pragma pack(push, 1)
     struct RTL_FEATURE_CONFIGURATION {
         unsigned int featureId;
@@ -381,6 +405,7 @@ std::optional<bool> IsOsFeatureEnabled(UINT32 featureId) {
         unsigned int payload;
     };
 #pragma pack(pop)
+
     using RtlQueryFeatureConfiguration_t =
         int(NTAPI*)(UINT32, int, INT64*, RTL_FEATURE_CONFIGURATION*);
     static RtlQueryFeatureConfiguration_t pRtlQueryFeatureConfiguration = []() {
@@ -389,10 +414,12 @@ std::optional<bool> IsOsFeatureEnabled(UINT32 featureId) {
                             hNtDll, "RtlQueryFeatureConfiguration")
                       : nullptr;
     }();
+
     if (!pRtlQueryFeatureConfiguration) {
         Wh_Log(L"RtlQueryFeatureConfiguration not found");
         return std::nullopt;
     }
+
     RTL_FEATURE_CONFIGURATION feature = {0};
     INT64 changeStamp = 0;
     HRESULT hr =
@@ -400,6 +427,7 @@ std::optional<bool> IsOsFeatureEnabled(UINT32 featureId) {
     if (SUCCEEDED(hr)) {
         Wh_Log(L"RtlQueryFeatureConfiguration result for %u: %d", featureId,
                feature.enabledState);
+
         switch (feature.enabledState) {
             case FEATURE_ENABLED_STATE_DISABLED:
                 return false;
@@ -412,12 +440,15 @@ std::optional<bool> IsOsFeatureEnabled(UINT32 featureId) {
         Wh_Log(L"RtlQueryFeatureConfiguration error for %u: %08X", featureId,
                hr);
     }
+
     return std::nullopt;
 }
+
 FrameworkElement EnumChildElements(
     FrameworkElement element,
     std::function<bool(FrameworkElement)> enumCallback) {
     int childrenCount = Media::VisualTreeHelper::GetChildrenCount(element);
+
     for (int i = 0; i < childrenCount; i++) {
         auto child = Media::VisualTreeHelper::GetChild(element, i)
                          .try_as<FrameworkElement>();
@@ -425,23 +456,28 @@ FrameworkElement EnumChildElements(
             Wh_Log(L"Failed to get child %d of %d", i + 1, childrenCount);
             continue;
         }
+
         if (enumCallback(child)) {
             return child;
         }
     }
+
     return nullptr;
 }
+
 FrameworkElement FindChildByName(FrameworkElement element, PCWSTR name) {
     return EnumChildElements(element, [name](FrameworkElement child) {
         return child.Name() == name;
     });
 }
+
 FrameworkElement FindChildByClassName(FrameworkElement element,
                                       PCWSTR className) {
     return EnumChildElements(element, [className](FrameworkElement child) {
         return winrt::get_class_name(child) == className;
     });
 }
+
 bool IsVerticalTaskbar() {
     APPBARDATA appBarData = {
         .cbSize = sizeof(APPBARDATA),
@@ -450,8 +486,10 @@ bool IsVerticalTaskbar() {
         Wh_Log(L"SHAppBarMessage(ABM_GETTASKBARPOS) failed");
         return false;
     }
+
     return appBarData.uEdge == ABE_LEFT || appBarData.uEdge == ABE_RIGHT;
 }
+
 void OverrideResourceDirectoryLookup(
     PCSTR sourceFunctionName,
     const winrt::Windows::Foundation::IInspectable* key,
@@ -459,10 +497,12 @@ void OverrideResourceDirectoryLookup(
     if (g_unloading) {
         return;
     }
+
     const auto keyString = key->try_as<winrt::hstring>();
     if (!keyString) {
         return;
     }
+
     double newValueDouble;
     if (*keyString == L"MediumTaskbarButtonExtent") {
         newValueDouble = g_settings_tbiconsize.taskbarButtonWidth;
@@ -471,16 +511,19 @@ void OverrideResourceDirectoryLookup(
     } else {
         return;
     }
+
     const auto valueDouble = value->try_as<double>();
     if (!valueDouble) {
         return;
     }
+
     if (newValueDouble != *valueDouble) {
         Wh_Log(L"[%S] Overriding value %s: %f->%f", sourceFunctionName,
                keyString->c_str(), *valueDouble, newValueDouble);
         *value = winrt::box_value(newValueDouble);
     }
 }
+
 using ResourceDictionary_Lookup_TaskbarView_t =
     winrt::Windows::Foundation::IInspectable*(
         WINAPI*)(void* pThis,
@@ -493,14 +536,19 @@ ResourceDictionary_Lookup_TaskbarView_Hook(
     void* pThis,
     void** result,
     winrt::Windows::Foundation::IInspectable* key) {
+    // 
+
     auto ret =
         ResourceDictionary_Lookup_TaskbarView_Original(pThis, result, key);
     if (!*ret) {
         return ret;
     }
+
     OverrideResourceDirectoryLookup(__FUNCTION__, key, ret);
+
     return ret;
 }
+
 using ResourceDictionary_Lookup_SearchUxUi_t =
     winrt::Windows::Foundation::IInspectable*(
         WINAPI*)(void* pThis,
@@ -513,14 +561,19 @@ ResourceDictionary_Lookup_SearchUxUi_Hook(
     void* pThis,
     void** result,
     winrt::Windows::Foundation::IInspectable* key) {
+    // 
+
     auto ret =
         ResourceDictionary_Lookup_SearchUxUi_Original(pThis, result, key);
     if (!*ret) {
         return ret;
     }
+
     OverrideResourceDirectoryLookup(__FUNCTION__, key, ret);
+
     return ret;
 }
+
 using IconUtils_GetIconSize_t = void(WINAPI*)(bool isSmall,
                                               int type,
                                               SIZE* size);
@@ -531,16 +584,20 @@ void WINAPI IconUtils_GetIconSize_Hook(bool isSmall, int type, SIZE* size) {
                __PRETTY_FUNCTION__, g_hasDynamicIconScaling);
         return true;
     }();
+
     if (g_hasDynamicIconScaling) {
         IconUtils_GetIconSize_Original(isSmall, type, size);
         return;
     }
+
     IconUtils_GetIconSize_Original(isSmall, type, size);
+
     if (!g_unloading && !isSmall) {
         size->cx = MulDiv(size->cx, g_settings_tbiconsize.iconSize, 24);
         size->cy = MulDiv(size->cy, g_settings_tbiconsize.iconSize, 24);
     }
 }
+
 using IconContainer_IsStorageRecreationRequired_t = bool(WINAPI*)(void* pThis,
                                                                   void* param1,
                                                                   int flags);
@@ -554,29 +611,40 @@ bool WINAPI IconContainer_IsStorageRecreationRequired_Hook(void* pThis,
                __PRETTY_FUNCTION__, g_hasDynamicIconScaling);
         return true;
     }();
+
     if (g_hasDynamicIconScaling) {
         return IconContainer_IsStorageRecreationRequired_Original(pThis, param1,
                                                                   flags);
     }
+
     if (g_applyingSettings) {
         return true;
     }
+
     return IconContainer_IsStorageRecreationRequired_Original(pThis, param1,
                                                               flags);
 }
+
 using TrayUI_GetMinSize_t = void(WINAPI*)(void* pThis,
                                           HMONITOR monitor,
                                           SIZE* size);
 TrayUI_GetMinSize_t TrayUI_GetMinSize_Original;
 void WINAPI TrayUI_GetMinSize_Hook(void* pThis, HMONITOR monitor, SIZE* size) {
+    
+
     TrayUI_GetMinSize_Original(pThis, monitor, size);
+
+    // Reassign min height to fix displaced secondary taskbar when auto-hide is
+    // enabled.
     if (!IsVerticalTaskbar() && g_taskbarHeight) {
         UINT dpiX = 0;
         UINT dpiY = 0;
         GetDpiForMonitor(monitor, MDT_DEFAULT, &dpiX, &dpiY);
+
         size->cy = MulDiv(g_taskbarHeight, dpiY, 96);
     }
 }
+
 using CIconLoadingFunctions_GetClassLongPtrW_t = ULONG_PTR(WINAPI*)(void* pThis,
                                                                     HWND hWnd,
                                                                     int nIndex);
@@ -587,17 +655,22 @@ ULONG_PTR WINAPI CIconLoadingFunctions_GetClassLongPtrW_Hook(void* pThis,
                                                              int nIndex) {
     Wh_Log(L"> hasDynamicIconScaling=%d, nIndex=%d", g_hasDynamicIconScaling,
            nIndex);
+
     if (g_hasDynamicIconScaling) {
         return CIconLoadingFunctions_GetClassLongPtrW_Original(pThis, hWnd,
                                                                nIndex);
     }
+
     if (!g_unloading && nIndex == GCLP_HICON && g_settings_tbiconsize.iconSize <= 16) {
         nIndex = GCLP_HICONSM;
     }
+
     ULONG_PTR ret =
         CIconLoadingFunctions_GetClassLongPtrW_Original(pThis, hWnd, nIndex);
+
     return ret;
 }
+
 using CIconLoadingFunctions_SendMessageCallbackW_t =
     BOOL(WINAPI*)(void* pThis,
                   HWND hWnd,
@@ -618,35 +691,46 @@ CIconLoadingFunctions_SendMessageCallbackW_Hook(void* pThis,
                                                 ULONG_PTR dwData) {
     Wh_Log(L"> hasDynamicIconScaling=%d, Msg=%u, wParam=%zu, lParam=%zu",
            g_hasDynamicIconScaling, Msg, wParam, lParam);
+
     if (g_hasDynamicIconScaling) {
         return CIconLoadingFunctions_SendMessageCallbackW_Original(
             pThis, hWnd, Msg, wParam, lParam, lpResultCallBack, dwData);
     }
+
     if (!g_unloading && Msg == WM_GETICON && wParam == ICON_BIG &&
         g_settings_tbiconsize.iconSize <= 16) {
         wParam = ICON_SMALL2;
     }
+
     BOOL ret = CIconLoadingFunctions_SendMessageCallbackW_Original(
         pThis, hWnd, Msg, wParam, lParam, lpResultCallBack, dwData);
+
     return ret;
 }
+
 using ShellIconLoaderV2_LoadAsyncIcon__ResumeCoro_t =
     void(WINAPI*)(void* pThis);
 ShellIconLoaderV2_LoadAsyncIcon__ResumeCoro_t
     ShellIconLoaderV2_LoadAsyncIcon__ResumeCoro_Original;
 void WINAPI ShellIconLoaderV2_LoadAsyncIcon__ResumeCoro_Hook(void* pThis) {
     Wh_Log(L"> hasDynamicIconScaling=%d", g_hasDynamicIconScaling);
+
     if (g_hasDynamicIconScaling) {
         ShellIconLoaderV2_LoadAsyncIcon__ResumeCoro_Original(pThis);
         return;
     }
+
     g_shellIconLoaderV2_LoadAsyncIcon__ResumeCoro_ThreadId =
         GetCurrentThreadId();
+
     ShellIconLoaderV2_LoadAsyncIcon__ResumeCoro_Original(pThis);
+
     g_shellIconLoaderV2_LoadAsyncIcon__ResumeCoro_ThreadId = 0;
 }
+
 using TrayUI__StuckTrayChange_t = void(WINAPI*)(void* pThis);
 TrayUI__StuckTrayChange_t TrayUI__StuckTrayChange_Original;
+
 using TrayUI__HandleSettingChange_t = void(WINAPI*)(void* pThis,
                                                     void* param1,
                                                     void* param2,
@@ -658,11 +742,15 @@ void WINAPI TrayUI__HandleSettingChange_Hook(void* pThis,
                                              void* param2,
                                              void* param3,
                                              void* param4) {
+    
+
     TrayUI__HandleSettingChange_Original(pThis, param1, param2, param3, param4);
+
     if (g_applyingSettings) {
         TrayUI__StuckTrayChange_Original(pThis);
     }
 }
+
 using TaskListItemViewModel_GetIconHeight_t = int(WINAPI*)(void* pThis,
                                                            void* param1,
                                                            double* iconHeight);
@@ -676,17 +764,22 @@ int WINAPI TaskListItemViewModel_GetIconHeight_Hook(void* pThis,
                __PRETTY_FUNCTION__, g_hasDynamicIconScaling);
         return true;
     }();
+
     if (g_hasDynamicIconScaling) {
         return TaskListItemViewModel_GetIconHeight_Original(pThis, param1,
                                                             iconHeight);
     }
+
     int ret =
         TaskListItemViewModel_GetIconHeight_Original(pThis, param1, iconHeight);
+
     if (!g_unloading) {
         *iconHeight = g_settings_tbiconsize.iconSize;
     }
+
     return ret;
 }
+
 using TaskListGroupViewModel_GetIconHeight_t = int(WINAPI*)(void* pThis,
                                                             void* param1,
                                                             double* iconHeight);
@@ -696,17 +789,22 @@ int WINAPI TaskListGroupViewModel_GetIconHeight_Hook(void* pThis,
                                                      void* param1,
                                                      double* iconHeight) {
     Wh_Log(L"> hasDynamicIconScaling=%d", g_hasDynamicIconScaling);
+
     if (g_hasDynamicIconScaling) {
         return TaskListGroupViewModel_GetIconHeight_Original(pThis, param1,
                                                              iconHeight);
     }
+
     int ret = TaskListGroupViewModel_GetIconHeight_Original(pThis, param1,
                                                             iconHeight);
+
     if (!g_unloading) {
         *iconHeight = g_settings_tbiconsize.iconSize;
     }
+
     return ret;
 }
+
 using TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_t =
     double(WINAPI*)(int enumTaskbarSize);
 TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_t
@@ -716,16 +814,22 @@ TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_Hook(
     int enumTaskbarSize) {
     Wh_Log(L"> hasDynamicIconScaling=%d, enumTaskbarSize=%d",
            g_hasDynamicIconScaling, enumTaskbarSize);
+
+    // Even if the feature flag is enabled, the feature may not be actually
+    // enabled for some reason. Handle this here by resetting the flag.
     if (g_hasDynamicIconScaling) {
         Wh_Log(L"Setting hasDynamicIconScaling to false");
         g_hasDynamicIconScaling = false;
     }
+
     if (!g_unloading && (enumTaskbarSize == 1 || enumTaskbarSize == 2)) {
-        return g_settings_tbiconsize.iconSize ;
+        return g_settings_tbiconsize.iconSize;
     }
+
     return TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_Original(
         enumTaskbarSize);
 }
+
 using TaskbarConfiguration_GetIconHeightInViewPixels_double_t =
     double(WINAPI*)(double baseHeight);
 TaskbarConfiguration_GetIconHeightInViewPixels_double_t
@@ -734,16 +838,22 @@ double WINAPI
 TaskbarConfiguration_GetIconHeightInViewPixels_double_Hook(double baseHeight) {
     Wh_Log(L"> hasDynamicIconScaling=%d, baseHeight=%f",
            g_hasDynamicIconScaling, baseHeight);
+
+    // Even if the feature flag is enabled, the feature may not be actually
+    // enabled for some reason. Handle this here by resetting the flag.
     if (g_hasDynamicIconScaling) {
         Wh_Log(L"Setting hasDynamicIconScaling to false");
         g_hasDynamicIconScaling = false;
     }
+
     if (!g_unloading) {
-        return g_settings_tbiconsize.iconSize ;
+        return g_settings_tbiconsize.iconSize;
     }
+
     return TaskbarConfiguration_GetIconHeightInViewPixels_double_Original(
         baseHeight);
 }
+
 using TaskbarConfiguration_GetIconHeightInViewPixels_method_t =
     double(WINAPI*)(void* pThis);
 TaskbarConfiguration_GetIconHeightInViewPixels_method_t
@@ -755,21 +865,27 @@ TaskbarConfiguration_GetIconHeightInViewPixels_method_Hook(void* pThis) {
                __PRETTY_FUNCTION__, g_hasDynamicIconScaling);
         return true;
     }();
+
     double iconSize =
         TaskbarConfiguration_GetIconHeightInViewPixels_method_Original(pThis);
+
     if (!g_unloading) {
         return iconSize <= 16 ? g_settings_tbiconsize.iconSizeSmall : g_settings_tbiconsize.iconSize;
     }
+
     return iconSize;
 }
+
 using TaskListButton_IconHeight_t = void(WINAPI*)(void* pThis, double height);
 TaskListButton_IconHeight_t TaskListButton_IconHeight_Original;
+
 size_t GetIconHeightOffset() {
     static size_t iconHeightOffset = []() -> size_t {
         if (!TaskListButton_IconHeight_Original) {
             Wh_Log(L"Error: TaskListButton_IconHeight_Original is null");
             return 0;
         }
+
         size_t offset =
 #if defined(_M_X64)
             OffsetFromAssemblyRegex(
@@ -789,23 +905,29 @@ size_t GetIconHeightOffset() {
         Wh_Log(L"iconHeightOffset=0x%X", offset);
         return offset > 0xFFFF ? 0 : offset;
     }();
+
     return iconHeightOffset;
 }
+
 void TaskListButton_IconHeight_InitOffsets() {
     GetIconHeightOffset();
 }
+
 using SystemTrayController_GetFrameSize_t =
     double(WINAPI*)(void* pThis, int enumTaskbarSize);
 SystemTrayController_GetFrameSize_t SystemTrayController_GetFrameSize_Original;
 double WINAPI SystemTrayController_GetFrameSize_Hook(void* pThis,
                                                      int enumTaskbarSize) {
     Wh_Log(L"> %d", enumTaskbarSize);
+
     if (!IsVerticalTaskbar() && g_taskbarHeight &&
         (enumTaskbarSize == 1 || enumTaskbarSize == 2)) {
         return g_taskbarHeight;
     }
+
     return SystemTrayController_GetFrameSize_Original(pThis, enumTaskbarSize);
 }
+
 using SystemTraySecondaryController_GetFrameSize_t =
     double(WINAPI*)(void* pThis, int enumTaskbarSize);
 SystemTraySecondaryController_GetFrameSize_t
@@ -814,34 +936,43 @@ double WINAPI
 SystemTraySecondaryController_GetFrameSize_Hook(void* pThis,
                                                 int enumTaskbarSize) {
     Wh_Log(L"> %d", enumTaskbarSize);
+
     if (!IsVerticalTaskbar() && g_taskbarHeight &&
         (enumTaskbarSize == 1 || enumTaskbarSize == 2)) {
         return g_taskbarHeight;
     }
+
     return SystemTraySecondaryController_GetFrameSize_Original(pThis,
                                                                enumTaskbarSize);
 }
+
 using TaskbarConfiguration_GetFrameSize_t =
     double(WINAPI*)(int enumTaskbarSize);
 TaskbarConfiguration_GetFrameSize_t TaskbarConfiguration_GetFrameSize_Original;
 double WINAPI TaskbarConfiguration_GetFrameSize_Hook(int enumTaskbarSize) {
     Wh_Log(L"> %d", enumTaskbarSize);
+
     if (!g_originalTaskbarHeight &&
         (enumTaskbarSize == 1 || enumTaskbarSize == 2)) {
         g_originalTaskbarHeight =
             TaskbarConfiguration_GetFrameSize_Original(enumTaskbarSize);
     }
+
     if (!IsVerticalTaskbar() && g_taskbarHeight &&
         (enumTaskbarSize == 1 || enumTaskbarSize == 2)) {
         return g_taskbarHeight;
     }
+
     return TaskbarConfiguration_GetFrameSize_Original(enumTaskbarSize);
 }
+
 #ifdef _M_ARM64
 thread_local double* g_TaskbarConfiguration_UpdateFrameSize_frameSize;
+
 using TaskbarConfiguration_UpdateFrameSize_t = void(WINAPI*)(void* pThis);
 TaskbarConfiguration_UpdateFrameSize_t
     TaskbarConfiguration_UpdateFrameSize_SymbolAddress;
+
 LONG GetFrameSizeOffset() {
     static LONG frameSizeOffset = []() -> LONG {
         if (!TaskbarConfiguration_UpdateFrameSize_SymbolAddress) {
@@ -850,6 +981,9 @@ LONG GetFrameSizeOffset() {
                 L"null");
             return 0;
         }
+
+        // Find the offset to the frame size.
+        // str d16, [x19, #0x50]
         const DWORD* start =
             (const DWORD*)TaskbarConfiguration_UpdateFrameSize_SymbolAddress;
         const DWORD* end = start + 0x80;
@@ -859,58 +993,78 @@ LONG GetFrameSizeOffset() {
             if (!Wh_Disasm((void*)p, &result1)) {
                 break;
             }
+
             std::string_view s1 = result1.text;
             if (s1 == "ret") {
                 break;
             }
+
             std::match_results<std::string_view::const_iterator> match1;
             if (!std::regex_match(s1.begin(), s1.end(), match1, regex1)) {
                 continue;
             }
+
+            // Wh_Log(L"%S", result1.text);
             LONG offset = std::stoull(match1[1], nullptr, 16);
             Wh_Log(L"frameSizeOffset=0x%X", offset);
             return (offset < 0 || offset > 0xFFFF) ? 0 : offset;
         }
+
         Wh_Log(L"frameSizeOffset not found");
         return 0;
     }();
+
     return frameSizeOffset;
 }
+
 void TaskbarConfiguration_UpdateFrameSize_InitOffsets() {
     GetFrameSizeOffset();
 }
+
 TaskbarConfiguration_UpdateFrameSize_t
     TaskbarConfiguration_UpdateFrameSize_Original;
 void WINAPI TaskbarConfiguration_UpdateFrameSize_Hook(void* pThis) {
+    
+
     LONG frameSizeOffset = GetFrameSizeOffset();
     if (!frameSizeOffset) {
         Wh_Log(L"Error: frameSizeOffset is invalid");
         TaskbarConfiguration_UpdateFrameSize_Original(pThis);
         return;
     }
+
     g_TaskbarConfiguration_UpdateFrameSize_frameSize =
         (double*)((BYTE*)pThis + frameSizeOffset);
+
     TaskbarConfiguration_UpdateFrameSize_Original(pThis);
+
     g_TaskbarConfiguration_UpdateFrameSize_frameSize = nullptr;
 }
+
 using Event_operator_call_t = void(WINAPI*)(void* pThis);
 Event_operator_call_t Event_operator_call_Original;
 void WINAPI Event_operator_call_Hook(void* pThis) {
+    
+
     if (g_TaskbarConfiguration_UpdateFrameSize_frameSize) {
         if (!g_originalTaskbarHeight) {
             g_originalTaskbarHeight =
                 *g_TaskbarConfiguration_UpdateFrameSize_frameSize;
         }
+
         if (!IsVerticalTaskbar() && g_taskbarHeight) {
             *g_TaskbarConfiguration_UpdateFrameSize_frameSize = g_taskbarHeight;
         }
     }
+
     Event_operator_call_Original(pThis);
 }
 #endif  // _M_ARM64
+
 using SystemTrayController_UpdateFrameSize_t = void(WINAPI*)(void* pThis);
 SystemTrayController_UpdateFrameSize_t
     SystemTrayController_UpdateFrameSize_SymbolAddress;
+
 LONG GetLastHeightOffset() {
     static LONG lastHeightOffset = []() -> LONG {
         if (!SystemTrayController_UpdateFrameSize_SymbolAddress) {
@@ -919,7 +1073,12 @@ LONG GetLastHeightOffset() {
                 L"null");
             return 0;
         }
+
+        // Find the last height offset to reset the height value.
 #if defined(_M_X64)
+        // 66 0f 2e b3 b0 00 00 00 UCOMISD    uVar4,qword ptr [RBX + 0xb0]
+        // 7a 4c                   JP         LAB_180075641
+        // 75 4a                   JNZ        LAB_180075641
         const BYTE* start =
             (const BYTE*)SystemTrayController_UpdateFrameSize_SymbolAddress;
         const BYTE* end = start + 0x200;
@@ -932,6 +1091,9 @@ LONG GetLastHeightOffset() {
             }
         }
 #elif defined(_M_ARM64)
+        // fd405a70 ldr  d16,[x19,#0xB0]
+        // 1e702000 fcmp d0,d16
+        // 54000080 beq  [...]::UpdateFrameSize+0x6c
         const DWORD* start =
             (const DWORD*)SystemTrayController_UpdateFrameSize_SymbolAddress;
         const DWORD* end = start + 0x80;
@@ -943,14 +1105,17 @@ LONG GetLastHeightOffset() {
             if (!Wh_Disasm((void*)p, &result1)) {
                 break;
             }
+
             std::string_view s1 = result1.text;
             if (s1 == "ret") {
                 break;
             }
+
             std::match_results<std::string_view::const_iterator> match1;
             if (!std::regex_match(s1.begin(), s1.end(), match1, regex1)) {
                 continue;
             }
+
             WH_DISASM_RESULT result2;
             if (!Wh_Disasm((void*)(p + 1), &result2)) {
                 break;
@@ -967,6 +1132,10 @@ LONG GetLastHeightOffset() {
             if (!std::regex_match(s3.begin(), s3.end(), regex3)) {
                 continue;
             }
+
+            // Wh_Log(L"%S", result1.text);
+            // Wh_Log(L"%S", result2.text);
+            // Wh_Log(L"%S", result3.text);
             LONG offset = std::stoull(match1[1], nullptr, 16);
             Wh_Log(L"lastHeightOffset=0x%X", offset);
             return (offset < 0 || offset > 0xFFFF) ? 0 : offset;
@@ -974,48 +1143,66 @@ LONG GetLastHeightOffset() {
 #else
 #error "Unsupported architecture"
 #endif
+
         Wh_Log(L"lastHeightOffset not found");
         return 0;
     }();
+
     return lastHeightOffset;
 }
+
 void SystemTrayController_UpdateFrameSize_InitOffsets() {
     GetLastHeightOffset();
 }
+
 SystemTrayController_UpdateFrameSize_t
     SystemTrayController_UpdateFrameSize_Original;
 void WINAPI SystemTrayController_UpdateFrameSize_Hook(void* pThis) {
+    
+
     if (IsVerticalTaskbar()) {
         SystemTrayController_UpdateFrameSize_Original(pThis);
         return;
     }
+
     LONG lastHeightOffset = GetLastHeightOffset();
     if (lastHeightOffset) {
         *(double*)((BYTE*)pThis + lastHeightOffset) = 0;
     } else {
         Wh_Log(L"Error: lastHeightOffset is invalid");
     }
+
     g_inSystemTrayController_UpdateFrameSize = true;
+
     SystemTrayController_UpdateFrameSize_Original(pThis);
+
     g_inSystemTrayController_UpdateFrameSize = false;
 }
+
 using TaskbarFrame_MaxHeight_double_t = void(WINAPI*)(void* pThis,
                                                       double value);
 TaskbarFrame_MaxHeight_double_t TaskbarFrame_MaxHeight_double_Original;
+
 using TaskbarFrame_Height_double_t = void(WINAPI*)(void* pThis, double value);
 TaskbarFrame_Height_double_t TaskbarFrame_Height_double_Original;
 void WINAPI TaskbarFrame_Height_double_Hook(void* pThis, double value) {
+    
+
     if (IsVerticalTaskbar()) {
         TaskbarFrame_Height_double_Original(pThis, value);
         return;
     }
+
     if (TaskbarFrame_MaxHeight_double_Original) {
         TaskbarFrame_MaxHeight_double_Original(
             pThis, std::numeric_limits<double>::infinity());
     }
+
     return TaskbarFrame_Height_double_Original(pThis, value);
 }
+
 void* TaskbarController_OnGroupingModeChanged_Original;
+
 LONG GetTaskbarFrameOffset() {
     static LONG taskbarFrameOffset = []() -> LONG {
         if (!TaskbarController_OnGroupingModeChanged_Original) {
@@ -1024,7 +1211,12 @@ LONG GetTaskbarFrameOffset() {
                 L"null");
             return 0;
         }
+
 #if defined(_M_X64)
+        // 48:83EC 28               | sub rsp,28
+        // 48:8B81 88020000         | mov rax,qword ptr ds:[rcx+288]
+        // or
+        // 4C:8B81 80020000         | mov r8,qword ptr ds:[rcx+280]
         const BYTE* p =
             (const BYTE*)TaskbarController_OnGroupingModeChanged_Original;
         if (p && p[0] == 0x48 && p[1] == 0x83 && p[2] == 0xEC &&
@@ -1035,6 +1227,10 @@ LONG GetTaskbarFrameOffset() {
             return (offset < 0 || offset > 0xFFFF) ? 0 : offset;
         }
 #elif defined(_M_ARM64)
+        // 00000001`806b1810 a9bf7bfd stp fp,lr,[sp,#-0x10]!
+        // 00000001`806b1814 910003fd mov fp,sp
+        // 00000001`806b1818 aa0003e8 mov x8,x0
+        // 00000001`806b181c f9414500 ldr x0,[x8,#0x288]
         const DWORD* start =
             (const DWORD*)TaskbarController_OnGroupingModeChanged_Original;
         const DWORD* end = start + 10;
@@ -1044,14 +1240,18 @@ LONG GetTaskbarFrameOffset() {
             if (!Wh_Disasm((void*)p, &result1)) {
                 break;
             }
+
             std::string_view s1 = result1.text;
             if (s1 == "ret") {
                 break;
             }
+
             std::match_results<std::string_view::const_iterator> match1;
             if (!std::regex_match(s1.begin(), s1.end(), match1, regex1)) {
                 continue;
             }
+
+            // Wh_Log(L"%S", result1.text);
             LONG offset = std::stoull(match1[1], nullptr, 16);
             Wh_Log(L"taskbarFrameOffset=0x%X", offset);
             return (offset < 0 || offset > 0xFFFF) ? 0 : offset;
@@ -1059,34 +1259,43 @@ LONG GetTaskbarFrameOffset() {
 #else
 #error "Unsupported architecture"
 #endif
+
         Wh_Log(L"taskbarFrameOffset not found");
         return 0;
     }();
+
     return taskbarFrameOffset;
 }
+
 void TaskbarController_OnGroupingModeChanged_InitOffsets() {
     GetTaskbarFrameOffset();
 }
+
 using TaskbarController_UpdateFrameHeight_t = void(WINAPI*)(void* pThis);
 TaskbarController_UpdateFrameHeight_t
     TaskbarController_UpdateFrameHeight_Original;
 void WINAPI TaskbarController_UpdateFrameHeight_Hook(void* pThis) {
+    
+
     if (IsVerticalTaskbar()) {
         TaskbarController_UpdateFrameHeight_Original(pThis);
         return;
     }
+
     LONG taskbarFrameOffset = GetTaskbarFrameOffset();
     if (!taskbarFrameOffset) {
         Wh_Log(L"Error: taskbarFrameOffset is invalid");
         TaskbarController_UpdateFrameHeight_Original(pThis);
         return;
     }
+
     void* taskbarFrame = *(void**)((BYTE*)pThis + taskbarFrameOffset);
     if (!taskbarFrame) {
         Wh_Log(L"Error: taskbarFrame is null");
         TaskbarController_UpdateFrameHeight_Original(pThis);
         return;
     }
+
     FrameworkElement taskbarFrameElement = nullptr;
     ((IUnknown**)taskbarFrame)[1]->QueryInterface(
         winrt::guid_of<FrameworkElement>(),
@@ -1096,8 +1305,12 @@ void WINAPI TaskbarController_UpdateFrameHeight_Hook(void* pThis) {
         TaskbarController_UpdateFrameHeight_Original(pThis);
         return;
     }
+
     taskbarFrameElement.MaxHeight(std::numeric_limits<double>::infinity());
+
     TaskbarController_UpdateFrameHeight_Original(pThis);
+
+    // Adjust parent grid height if needed.
     auto contentGrid = Media::VisualTreeHelper::GetParent(taskbarFrameElement)
                            .try_as<FrameworkElement>();
     if (contentGrid) {
@@ -1110,23 +1323,36 @@ void WINAPI TaskbarController_UpdateFrameHeight_Hook(void* pThis) {
         }
     }
 }
+
 using SystemTraySecondaryController_UpdateFrameSize_t =
     void(WINAPI*)(void* pThis);
 SystemTraySecondaryController_UpdateFrameSize_t
     SystemTraySecondaryController_UpdateFrameSize_Original;
 void WINAPI SystemTraySecondaryController_UpdateFrameSize_Hook(void* pThis) {
+    
+
     g_inSystemTrayController_UpdateFrameSize = true;
+
     SystemTraySecondaryController_UpdateFrameSize_Original(pThis);
+
     g_inSystemTrayController_UpdateFrameSize = false;
 }
+
 using SystemTrayFrame_Height_t = void(WINAPI*)(void* pThis, double value);
 SystemTrayFrame_Height_t SystemTrayFrame_Height_Original;
 void WINAPI SystemTrayFrame_Height_Hook(void* pThis, double value) {
+    // 
+
     if (!IsVerticalTaskbar() && g_inSystemTrayController_UpdateFrameSize) {
+        
+        // Set the system tray height to NaN, otherwise it may not match the
+        // custom taskbar height.
         value = std::numeric_limits<double>::quiet_NaN();
     }
+
     SystemTrayFrame_Height_Original(pThis, value);
 }
+
 using TaskbarFrame_MeasureOverride_t =
     int(WINAPI*)(void* pThis,
                  winrt::Windows::Foundation::Size size,
@@ -1137,20 +1363,31 @@ int WINAPI TaskbarFrame_MeasureOverride_Hook(
     winrt::Windows::Foundation::Size size,
     winrt::Windows::Foundation::Size* resultSize) {
     g_hookCallCounter++;
+
+    
+
     int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
+
     g_pendingMeasureOverride = false;
+
     g_hookCallCounter--;
+
     return ret;
 }
+
 using TaskListButton_UpdateButtonPadding_t = void(WINAPI*)(void* pThis);
 TaskListButton_UpdateButtonPadding_t
     TaskListButton_UpdateButtonPadding_Original;
 void WINAPI TaskListButton_UpdateButtonPadding_Hook(void* pThis) {
     Wh_Log(L"> hasDynamicIconScaling=%d", g_hasDynamicIconScaling);
+
     if (!g_hasDynamicIconScaling || g_unloading) {
         TaskListButton_UpdateButtonPadding_Original(pThis);
         return;
     }
+
+    // Make sure to use a different value for other calculations such as
+    // padding. Value 16 and 32 have special treatment.
     double* iconHeight = nullptr;
     double prevIconHeight;
     if (size_t iconHeightOffset = GetIconHeightOffset()) {
@@ -1160,19 +1397,31 @@ void WINAPI TaskListButton_UpdateButtonPadding_Hook(void* pThis) {
         Wh_Log(L"Setting iconHeight: %f->%f", prevIconHeight, newIconHeight);
         *iconHeight = newIconHeight;
     }
+
     TaskListButton_UpdateButtonPadding_Original(pThis);
+
     if (iconHeight) {
         *iconHeight = prevIconHeight;
     }
 }
+
 using TaskListButton_OverlayIcon_t = void(WINAPI*)(void* pThis, void* param1);
 TaskListButton_OverlayIcon_t TaskListButton_OverlayIcon_Original;
 void WINAPI TaskListButton_OverlayIcon_Hook(void* pThis, void* param1) {
     Wh_Log(L"> hasDynamicIconScaling=%d", g_hasDynamicIconScaling);
+
     if (!g_hasDynamicIconScaling || g_unloading) {
         TaskListButton_OverlayIcon_Original(pThis, param1);
         return;
     }
+
+    // Value 16 causes badges to be shown as a small dot. There are still some
+    // glitches with the badges, e.g. switching from large icons to small icons
+    // doesn't update from the badge to the dot, but new badges are shown as
+    // dots with small icons. Fixing it might require hooking several additional
+    // functions. Maybe one day...
+    //
+    // This hook handles non-UWP badges (e.g. the Win7 taskbar sample).
     double* iconHeight = nullptr;
     double prevIconHeight;
     if (size_t iconHeightOffset = GetIconHeightOffset()) {
@@ -1182,19 +1431,31 @@ void WINAPI TaskListButton_OverlayIcon_Hook(void* pThis, void* param1) {
         Wh_Log(L"Setting iconHeight: %f->%f", prevIconHeight, newIconHeight);
         *iconHeight = newIconHeight;
     }
+
     TaskListButton_OverlayIcon_Original(pThis, param1);
+
     if (iconHeight) {
         *iconHeight = prevIconHeight;
     }
 }
+
 using TaskListButton_UpdateBadge_t = void(WINAPI*)(void* pThis);
 TaskListButton_UpdateBadge_t TaskListButton_UpdateBadge_Original;
 void WINAPI TaskListButton_UpdateBadge_Hook(void* pThis) {
     Wh_Log(L"> hasDynamicIconScaling=%d", g_hasDynamicIconScaling);
+
     if (!g_hasDynamicIconScaling || g_unloading) {
         TaskListButton_UpdateBadge_Original(pThis);
         return;
     }
+
+    // Value 16 causes badges to be shown as a small dot. There are still some
+    // glitches with the badges, e.g. switching from large icons to small icons
+    // doesn't update from the badge to the dot, but new badges are shown as
+    // dots with small icons. Fixing it might require hooking several additional
+    // functions. Maybe one day...
+    //
+    // This hook handles UWP badges (e.g. Unigram).
     double* iconHeight = nullptr;
     double prevIconHeight;
     if (size_t iconHeightOffset = GetIconHeightOffset()) {
@@ -1204,15 +1465,26 @@ void WINAPI TaskListButton_UpdateBadge_Hook(void* pThis) {
         Wh_Log(L"Setting iconHeight: %f->%f", prevIconHeight, newIconHeight);
         *iconHeight = newIconHeight;
     }
+
     TaskListButton_UpdateBadge_Original(pThis);
+
     if (iconHeight) {
         *iconHeight = prevIconHeight;
     }
 }
+
 void* TaskListButton_UpdateIconColumnDefinition_Original;
+
 LONG GetMediumTaskbarButtonExtentOffset() {
     static LONG mediumTaskbarButtonExtentOffset = []() -> LONG {
 #if defined(_M_X64)
+        // 40:53              | push rbx
+        // 48:83EC 60         | sub rsp,60
+        // 0F297424 50        | movaps xmmword ptr ss:[rsp+50],xmm6
+        // 48:8B05 B2EB1F00   | mov rax,qword ptr ds:[<__security_cookie>]
+        // 48:33C4            | xor rax,rsp
+        // 48:894424 48       | mov qword ptr ss:[rsp+48],rax
+        // F2:0F10B1 38030000 | movsd xmm6,qword ptr ds:[rcx+338]
         const BYTE* start =
             (const BYTE*)TaskListButton_UpdateIconColumnDefinition_Original;
         const BYTE* end = start + 0x200;
@@ -1223,6 +1495,7 @@ LONG GetMediumTaskbarButtonExtentOffset() {
                 Wh_Log(L"mediumTaskbarButtonExtentOffset=0x%X", offset);
                 return (offset < 0 || offset > 0xFFFF) ? 0 : offset;
             }
+
             if (p[0] == 0xF2 && p[1] == 0x44 && p[2] == 0x0F && p[3] == 0x10 &&
                 (p[4] & 0x81) == 0x81) {
                 LONG offset = *(LONG*)(p + 5);
@@ -1231,6 +1504,12 @@ LONG GetMediumTaskbarButtonExtentOffset() {
             }
         }
 #elif defined(_M_ARM64)
+        // ...
+        // fd41b670 ldr  d16,[x19,#0x368]
+        // fd419e71 ldr  d17,[x19,#0x338]
+        // 1e703a31 fsub d17,d17,d16
+        // fd41be70 ldr  d16,[x19,#0x378]
+        // 1e703a28 fsub d8,d17,d16
         const DWORD* start =
             (const DWORD*)TaskListButton_UpdateIconColumnDefinition_Original;
         const DWORD* end = start + 0x80;
@@ -1242,17 +1521,21 @@ LONG GetMediumTaskbarButtonExtentOffset() {
             if (!Wh_Disasm((void*)p, &result1)) {
                 break;
             }
+
             std::string_view s1 = result1.text;
             if (s1 == "ret") {
                 break;
             }
+
             std::match_results<std::string_view::const_iterator> match1;
             if (std::regex_match(s1.begin(), s1.end(), match1, regex1)) {
+                // Wh_Log(L"%S", result1.text);
                 cmdWithReg1 = p;
                 reg1 = match1[1];
                 break;
             }
         }
+
         if (cmdWithReg1) {
             std::regex regex2(R"(ldr\s+(d\d+), \[x\d+, #0x([0-9a-f]+)\])");
             for (const DWORD* p = start; p != cmdWithReg1; p++) {
@@ -1260,15 +1543,19 @@ LONG GetMediumTaskbarButtonExtentOffset() {
                 if (!Wh_Disasm((void*)p, &result1)) {
                     break;
                 }
+
                 std::string_view s1 = result1.text;
                 if (s1 == "ret") {
                     break;
                 }
+
                 std::match_results<std::string_view::const_iterator> match1;
                 if (!std::regex_match(s1.begin(), s1.end(), match1, regex2) ||
                     match1[1] != reg1) {
                     continue;
                 }
+
+                // Wh_Log(L"%S", result1.text);
                 LONG offset = std::stoull(match1[2], nullptr, 16);
                 Wh_Log(L"mediumTaskbarButtonExtentOffset=0x%X", offset);
                 return (offset < 0 || offset > 0xFFFF) ? 0 : offset;
@@ -1277,23 +1564,30 @@ LONG GetMediumTaskbarButtonExtentOffset() {
 #else
 #error "Unsupported architecture"
 #endif
+
         Wh_Log(L"Error: mediumTaskbarButtonExtentOffset not found");
         return 0;
     }();
+
     return mediumTaskbarButtonExtentOffset;
 }
+
 void TaskListButton_UpdateIconColumnDefinition_InitOffsets() {
     GetMediumTaskbarButtonExtentOffset();
 }
+
 using TaskListButton_UpdateVisualStates_t = void(WINAPI*)(void* pThis);
 TaskListButton_UpdateVisualStates_t TaskListButton_UpdateVisualStates_Original;
 void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
+    
+
     if (TaskListButton_UpdateIconColumnDefinition_Original &&
         (g_applyingSettings || g_taskbarButtonWidthCustomized)) {
         LONG mediumTaskbarButtonExtentOffset =
             GetMediumTaskbarButtonExtentOffset();
         if (mediumTaskbarButtonExtentOffset) {
             bool updateButtonPadding = false;
+
             double* mediumTaskbarButtonExtent =
                 (double*)((BYTE*)pThis + mediumTaskbarButtonExtentOffset);
             if (*mediumTaskbarButtonExtent >= 1 &&
@@ -1309,6 +1603,7 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
                     updateButtonPadding = true;
                 }
             }
+
             double* smallTaskbarButtonExtent =
                 g_hasDynamicIconScaling ? mediumTaskbarButtonExtent - 1
                                         : nullptr;
@@ -1325,6 +1620,7 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
                     updateButtonPadding = true;
                 }
             }
+
             if (updateButtonPadding) {
                 g_taskbarButtonWidthCustomized = true;
                 TaskListButton_UpdateButtonPadding_Hook(pThis);
@@ -1333,7 +1629,9 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
             Wh_Log(L"Error: mediumTaskbarButtonExtentOffset is invalid");
         }
     }
+
     TaskListButton_UpdateVisualStates_Original(pThis);
+
     if (g_applyingSettings && !g_hasDynamicIconScaling) {
         FrameworkElement taskListButtonElement = nullptr;
         ((IUnknown*)pThis + 3)
@@ -1352,6 +1650,7 @@ void WINAPI TaskListButton_UpdateVisualStates_Hook(void* pThis) {
         }
     }
 }
+
 using LaunchListItemViewModel_IconHeight_t = void(WINAPI*)(void* pThis,
                                                            double iconHeight);
 LaunchListItemViewModel_IconHeight_t
@@ -1359,31 +1658,41 @@ LaunchListItemViewModel_IconHeight_t
 void WINAPI LaunchListItemViewModel_IconHeight_Hook(void* pThis,
                                                     double iconHeight) {
     Wh_Log(L"> iconHeight=%f", iconHeight);
+
     g_smallIconSize = iconHeight == g_settings_tbiconsize.iconSizeSmall &&
                       iconHeight != g_settings_tbiconsize.iconSize;
+
     LaunchListItemViewModel_IconHeight_Original(pThis, iconHeight);
 }
+
 using ExperienceToggleButton_UpdateButtonPadding_t = void(WINAPI*)(void* pThis);
 ExperienceToggleButton_UpdateButtonPadding_t
     ExperienceToggleButton_UpdateButtonPadding_Original;
 void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
+    
+
     ExperienceToggleButton_UpdateButtonPadding_Original(pThis);
+
     if (g_hasDynamicIconScaling && g_unloading) {
         return;
     }
+
     FrameworkElement toggleButtonElement = nullptr;
     ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
                                            winrt::put_abi(toggleButtonElement));
     if (!toggleButtonElement) {
         return;
     }
+
     auto panelElement =
         FindChildByName(toggleButtonElement, L"ExperienceToggleButtonRootPanel")
             .try_as<Controls::Grid>();
     if (!panelElement) {
         return;
     }
+
     double defaultWidthExtra = -4;
+
     auto className = winrt::get_class_name(toggleButtonElement);
     if (className == L"Taskbar.ExperienceToggleButton") {
         auto automationId = Automation::AutomationProperties::GetAutomationId(
@@ -1392,22 +1701,29 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
             defaultWidthExtra = -3;
         }
     } else if (className == L"Taskbar.SearchBoxButton") {
+        // Only if search icon and not a search box.
         if (panelElement.Margin() != Thickness{}) {
             return;
         }
     } else {
         return;
     }
+
     double buttonWidth = panelElement.Width();
     if (!(buttonWidth > 0)) {
         return;
     }
+
+    // For the start button, the padding is different depending on the alignment
+    // of the taskbar (left/center).
     auto buttonPadding = panelElement.Padding();
+
     double defaultWidth = g_smallIconSize ? 32 : 44;
     double overrideWidth =
         g_unloading ? defaultWidth
                     : (g_smallIconSize ? g_settings_tbiconsize.taskbarButtonWidthSmall
                                        : g_settings_tbiconsize.taskbarButtonWidth);
+
     double newWidth = overrideWidth + buttonPadding.Left + buttonPadding.Right +
                       defaultWidthExtra;
     if (newWidth != buttonWidth) {
@@ -1416,39 +1732,51 @@ void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {
         panelElement.Width(newWidth);
     }
 }
+
 using SearchButtonBase_UpdateButtonPadding_t = void(WINAPI*)(void* pThis);
 SearchButtonBase_UpdateButtonPadding_t
     SearchButtonBase_UpdateButtonPadding_Original;
 void WINAPI SearchButtonBase_UpdateButtonPadding_Hook(void* pThis) {
+    
+
     SearchButtonBase_UpdateButtonPadding_Original(pThis);
+
     if (g_hasDynamicIconScaling && g_unloading) {
         return;
     }
+
     FrameworkElement toggleButtonElement = nullptr;
     ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
                                            winrt::put_abi(toggleButtonElement));
     if (!toggleButtonElement) {
         return;
     }
+
     auto panelElement =
         FindChildByName(toggleButtonElement, L"SearchBoxButtonRootPanel")
             .try_as<Controls::Grid>();
     if (!panelElement) {
         return;
     }
+
+    // Only if search icon and not a search box.
     if (FindChildByName(panelElement, L"SearchBoxTextBlock")) {
         return;
     }
+
     double buttonWidth = panelElement.Width();
     if (!(buttonWidth > 0)) {
         return;
     }
+
     auto buttonPadding = panelElement.Padding();
+
     double defaultWidth = g_smallIconSize ? 32 : 44;
     double overrideWidth =
         g_unloading ? defaultWidth
                     : (g_smallIconSize ? g_settings_tbiconsize.taskbarButtonWidthSmall
                                        : g_settings_tbiconsize.taskbarButtonWidth);
+
     double newWidth =
         overrideWidth + buttonPadding.Left + buttonPadding.Right - 4;
     if (newWidth != buttonWidth) {
@@ -1457,23 +1785,32 @@ void WINAPI SearchButtonBase_UpdateButtonPadding_Hook(void* pThis) {
         panelElement.Width(newWidth);
     }
 }
+
 using AugmentedEntryPointButton_UpdateButtonPadding_t =
     void(WINAPI*)(void* pThis);
 AugmentedEntryPointButton_UpdateButtonPadding_t
     AugmentedEntryPointButton_UpdateButtonPadding_Original;
 void WINAPI AugmentedEntryPointButton_UpdateButtonPadding_Hook(void* pThis) {
+    
+
     g_inAugmentedEntryPointButton_UpdateButtonPadding = true;
+
     AugmentedEntryPointButton_UpdateButtonPadding_Original(pThis);
+
     g_inAugmentedEntryPointButton_UpdateButtonPadding = false;
 }
+
 using RepeatButton_Width_t = void(WINAPI*)(void* pThis, double width);
 RepeatButton_Width_t RepeatButton_Width_Original;
 void WINAPI RepeatButton_Width_Hook(void* pThis, double width) {
     Wh_Log(L"> width=%f", width);
+
     RepeatButton_Width_Original(pThis, width);
+
     if (!g_inAugmentedEntryPointButton_UpdateButtonPadding) {
         return;
     }
+
     FrameworkElement button = nullptr;
     (*(IUnknown**)pThis)
         ->QueryInterface(winrt::guid_of<FrameworkElement>(),
@@ -1481,57 +1818,83 @@ void WINAPI RepeatButton_Width_Hook(void* pThis, double width) {
     if (!button) {
         return;
     }
+
     FrameworkElement augmentedEntryPointContentGrid =
         FindChildByName(button, L"AugmentedEntryPointContentGrid");
     if (!augmentedEntryPointContentGrid) {
         return;
     }
+
     double marginValue = static_cast<double>(40 - g_settings_tbiconsize.iconSize) / 2;
     if (marginValue < 0) {
         marginValue = 0;
     }
+
     EnumChildElements(augmentedEntryPointContentGrid, [marginValue](
                                                           FrameworkElement
                                                               child) {
         if (winrt::get_class_name(child) != L"Windows.UI.Xaml.Controls.Grid") {
             return false;
         }
+
         FrameworkElement panelGrid =
             FindChildByClassName(child, L"Windows.UI.Xaml.Controls.Grid");
         if (!panelGrid) {
             return false;
         }
+
         FrameworkElement panel = FindChildByClassName(
             panelGrid, L"AdaptiveCards.Rendering.Uwp.WholeItemsPanel");
         if (!panel) {
             return false;
         }
+
         Wh_Log(L"Processing %f x %f widget", panelGrid.Width(),
                panelGrid.Height());
+
         double labelsTopBorderExtraMargin = 0;
+
         bool widePanel = panelGrid.Width() > panelGrid.Height();
         if (widePanel) {
             auto margin = Thickness{3, 3, 3, 3};
+
             if (!g_unloading && marginValue <= 3) {
                 labelsTopBorderExtraMargin = 3 - marginValue;
                 margin.Left = marginValue;
                 margin.Top = marginValue;
+
+                // Logically these should be marginValue too, but having no
+                // right/bottom margin doesn't seem to matter, while having
+                // values which are too tight sometimes cause the icon to
+                // disappear for some reason. Relevant issue:
+                // https://github.com/ramensoftware/windhawk-mods/issues/726
                 margin.Right = 0;
                 margin.Bottom = 0;
             }
+
             Wh_Log(L"Setting Margin=%f,%f,%f,%f for panel", margin.Left,
                    margin.Top, margin.Right, margin.Bottom);
+
             panel.Margin(margin);
+
             panelGrid.VerticalAlignment(g_unloading
                                             ? VerticalAlignment::Stretch
                                             : VerticalAlignment::Center);
         } else {
             auto margin = Thickness{8, 8, 8, 8};
+
             if (!g_unloading) {
                 margin.Left = marginValue;
                 margin.Top = marginValue;
+
+                // Logically these should be marginValue too, but having no
+                // right/bottom margin doesn't seem to matter, while having
+                // values which are too tight sometimes cause the icon to
+                // disappear for some reason. Relevant issue:
+                // https://github.com/ramensoftware/windhawk-mods/issues/726
                 margin.Right = 0;
                 margin.Bottom = 0;
+
                 if (g_taskbarHeight < 48) {
                     margin.Top -= static_cast<double>(48 - g_taskbarHeight) / 2;
                     if (margin.Top < 0) {
@@ -1539,10 +1902,13 @@ void WINAPI RepeatButton_Width_Hook(void* pThis, double width) {
                     }
                 }
             }
+
             Wh_Log(L"Setting Margin=%f,%f,%f,%f for panel", margin.Left,
                    margin.Top, margin.Right, margin.Bottom);
+
             panel.Margin(margin);
         }
+
         FrameworkElement tickerGrid = panel;
         if ((tickerGrid = FindChildByClassName(
                  tickerGrid, L"Windows.UI.Xaml.Controls.Border")) &&
@@ -1550,10 +1916,13 @@ void WINAPI RepeatButton_Width_Hook(void* pThis, double width) {
                  tickerGrid, L"AdaptiveCards.Rendering.Uwp.WholeItemsPanel")) &&
             (tickerGrid = FindChildByClassName(
                  tickerGrid, L"Windows.UI.Xaml.Controls.Grid"))) {
+            // OK.
         } else {
             return false;
         }
+
         double badgeMaxValue = g_unloading ? 24 : 40 - marginValue * 2;
+
         FrameworkElement badgeSmall = tickerGrid;
         if ((badgeSmall = FindChildByName(badgeSmall, L"SmallTicker1")) &&
             (badgeSmall = FindChildByClassName(
@@ -1562,9 +1931,11 @@ void WINAPI RepeatButton_Width_Hook(void* pThis, double width) {
                  FindChildByName(badgeSmall, L"BadgeAnchorSmallTicker"))) {
             Wh_Log(L"Setting MaxWidth=%f, MaxHeight=%f for small badge",
                    badgeMaxValue, badgeMaxValue);
+
             badgeSmall.MaxWidth(badgeMaxValue);
             badgeSmall.MaxHeight(badgeMaxValue);
         }
+
         FrameworkElement badgeLarge = tickerGrid;
         if ((badgeLarge = FindChildByName(badgeLarge, L"LargeTicker1")) &&
             (badgeLarge = FindChildByClassName(
@@ -1573,31 +1944,42 @@ void WINAPI RepeatButton_Width_Hook(void* pThis, double width) {
                  FindChildByName(badgeLarge, L"BadgeAnchorLargeTicker"))) {
             Wh_Log(L"Setting MaxWidth=%f, MaxHeight=%f for large badge",
                    badgeMaxValue, badgeMaxValue);
+
             badgeLarge.MaxWidth(badgeMaxValue);
             badgeLarge.MaxHeight(badgeMaxValue);
         }
+
         FrameworkElement labelsBorder = tickerGrid;
         if ((labelsBorder = FindChildByName(labelsBorder, L"LargeTicker2"))) {
             auto margin = Thickness{0, labelsTopBorderExtraMargin, 0, 0};
+
             Wh_Log(L"Setting Margin=%f,%f,%f,%f for labels border", margin.Left,
                    margin.Top, margin.Right, margin.Bottom);
+
             labelsBorder.Margin(margin);
         }
+
         return false;
     });
 }
+
 using SHAppBarMessage_t = decltype(&SHAppBarMessage);
 SHAppBarMessage_t SHAppBarMessage_Original;
 auto WINAPI SHAppBarMessage_Hook(DWORD dwMessage, PAPPBARDATA pData) {
     auto ret = SHAppBarMessage_Original(dwMessage, pData);
+
+    // This is used to position secondary taskbars.
     if (dwMessage == ABM_QUERYPOS && ret && !IsVerticalTaskbar() &&
         g_taskbarHeight) {
+        
         pData->rc.top =
             pData->rc.bottom -
             MulDiv(g_taskbarHeight, GetDpiForWindow(pData->hWnd), 96);
     }
+
     return ret;
 }
+
 using SendMessageTimeoutW_t = decltype(&SendMessageTimeoutW);
 SendMessageTimeoutW_t SendMessageTimeoutW_Original;
 LRESULT WINAPI SendMessageTimeoutW_Hook(HWND hWnd,
@@ -1612,12 +1994,16 @@ LRESULT WINAPI SendMessageTimeoutW_Hook(HWND hWnd,
         !g_unloading && Msg == WM_GETICON && wParam == ICON_BIG &&
         (g_smallIconSize ? g_settings_tbiconsize.iconSizeSmall : g_settings_tbiconsize.iconSize) <=
             16) {
+        
         wParam = ICON_SMALL2;
     }
+
     LRESULT ret = SendMessageTimeoutW_Original(hWnd, Msg, wParam, lParam,
                                                fuFlags, uTimeout, lpdwResult);
+
     return ret;
 }
+
 void LoadSettingsTBIconSize() {
   g_settings_tbiconsize.iconSize = Wh_GetIntSetting(L"TaskbarIconSize");
   if (g_settings_tbiconsize.iconSize <= 0) g_settings_tbiconsize.iconSize = 44;
@@ -1636,8 +2022,10 @@ void LoadSettingsTBIconSize() {
   if (value <= 0) value = 74;
   g_settings_tbiconsize.taskbarButtonWidth = value;
 }
+
 HWND FindCurrentProcessTaskbarWnd() {
     HWND hTaskbarWnd = nullptr;
+
     EnumWindows(
         [](HWND hWnd, LPARAM lParam) -> BOOL {
             DWORD dwProcessId;
@@ -1652,38 +2040,49 @@ HWND FindCurrentProcessTaskbarWnd() {
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&hTaskbarWnd));
+
     return hTaskbarWnd;
 }
+
 bool ProtectAndMemcpy(DWORD protect, void* dst, const void* src, size_t size) {
     DWORD oldProtect;
     if (!VirtualProtect(dst, size, protect, &oldProtect)) {
         return false;
     }
+
     memcpy(dst, src, size);
     VirtualProtect(dst, size, oldProtect, &oldProtect);
     return true;
 }
+
 void ApplySettingsTBIconSize(int taskbarHeight) {
     if (taskbarHeight < 2) {
         taskbarHeight = 2;
     }
+
     HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
     if (!hTaskbarWnd) {
         Wh_Log(L"No taskbar found");
         g_taskbarHeight = taskbarHeight;
         return;
     }
+
     Wh_Log(L"Applying settings for taskbar %08X",
            (DWORD)(DWORD_PTR)hTaskbarWnd);
+
     if (!g_taskbarHeight) {
         RECT taskbarRect{};
         GetWindowRect(hTaskbarWnd, &taskbarRect);
         g_taskbarHeight = MulDiv(taskbarRect.bottom - taskbarRect.top, 96,
                                  GetDpiForWindow(hTaskbarWnd));
     }
+
     g_applyingSettings = true;
+
     if (!IsVerticalTaskbar() && taskbarHeight == g_taskbarHeight) {
         g_pendingMeasureOverride = true;
+
+        // Temporarily change the height to force a UI refresh.
         g_taskbarHeight = taskbarHeight - 1;
         if (!TaskbarConfiguration_GetFrameSize_Original &&
             double_48_value_Original) {
@@ -1691,16 +2090,23 @@ void ApplySettingsTBIconSize(int taskbarHeight) {
             ProtectAndMemcpy(PAGE_READWRITE, double_48_value_Original,
                              &tempTaskbarHeight, sizeof(double));
         }
+
+        // Trigger TrayUI::_HandleSettingChange.
         SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE,
                     0);
+
+        // Wait for the change to apply.
         for (int i = 0; i < 100; i++) {
             if (!g_pendingMeasureOverride) {
                 break;
             }
+
             Sleep(100);
         }
     }
+
     g_pendingMeasureOverride = true;
+
     g_taskbarHeight = taskbarHeight;
     if (!TaskbarConfiguration_GetFrameSize_Original &&
         double_48_value_Original) {
@@ -1708,32 +2114,43 @@ void ApplySettingsTBIconSize(int taskbarHeight) {
         ProtectAndMemcpy(PAGE_READWRITE, double_48_value_Original,
                          &tempTaskbarHeight, sizeof(double));
     }
+
+    // Trigger TrayUI::_HandleSettingChange.
     SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE, 0);
+
     if (!IsVerticalTaskbar()) {
+        // Wait for the change to apply.
         for (int i = 0; i < 100; i++) {
             if (!g_pendingMeasureOverride) {
                 break;
             }
+
             Sleep(100);
         }
     } else {
         g_pendingMeasureOverride = false;
     }
+
     HWND hReBarWindow32 =
         FindWindowEx(hTaskbarWnd, nullptr, L"ReBarWindow32", nullptr);
     if (hReBarWindow32) {
         HWND hMSTaskSwWClass =
             FindWindowEx(hReBarWindow32, nullptr, L"MSTaskSwWClass", nullptr);
         if (hMSTaskSwWClass) {
+            // Trigger CTaskBand::_HandleSyncDisplayChange.
             SendMessage(hMSTaskSwWClass, 0x452, 3, 0);
         }
     }
+
     g_applyingSettings = false;
 }
+
 bool HookTaskbarViewDllSymbols(HMODULE module) {
+    // Taskbar.View.dll, ExplorerExtensions.dll
     WindhawkUtils::SYMBOL_HOOK symbolHooks[] =  //
         {
             {
+                // For Windows 11 version 21H2.
                 {LR"(__real@4048000000000000)"},
                 &double_48_value_Original,
                 nullptr,
@@ -1742,29 +2159,35 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
             {
                 {
                     LR"(public: __cdecl winrt::impl::consume_Windows_Foundation_Collections_IMap<struct winrt::Windows::UI::Xaml::ResourceDictionary,struct winrt::Windows::Foundation::IInspectable,struct winrt::Windows::Foundation::IInspectable>::Lookup(struct winrt::Windows::Foundation::IInspectable const &)const )",
+
+                    // Windows 11 version 21H2.
                     LR"(public: struct winrt::Windows::Foundation::IInspectable __cdecl winrt::impl::consume_Windows_Foundation_Collections_IMap<struct winrt::Windows::UI::Xaml::ResourceDictionary,struct winrt::Windows::Foundation::IInspectable,struct winrt::Windows::Foundation::IInspectable>::Lookup(struct winrt::Windows::Foundation::IInspectable const &)const )",
                 },
                 &ResourceDictionary_Lookup_TaskbarView_Original,
                 ResourceDictionary_Lookup_TaskbarView_Hook,
             },
             {
+                // Pre-DynamicIconScaling.
                 {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskListItemViewModel,struct winrt::Taskbar::ITaskListItemViewModel>::GetIconHeight(void *,double *))"},
                 &TaskListItemViewModel_GetIconHeight_Original,
                 TaskListItemViewModel_GetIconHeight_Hook,
                 true,  // Gone in KB5040527 (Taskbar.View.dll 2124.16310.10.0).
             },
             {
+                // Pre-DynamicIconScaling.
                 {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskListGroupViewModel,struct winrt::Taskbar::ITaskbarAppItemViewModel>::GetIconHeight(void *,double *))"},
                 &TaskListGroupViewModel_GetIconHeight_Original,
                 TaskListGroupViewModel_GetIconHeight_Hook,
                 true,  // Missing in older Windows 11 versions.
             },
             {
+                // Pre-DynamicIconScaling.
                 {LR"(public: static double __cdecl winrt::Taskbar::implementation::TaskbarConfiguration::GetIconHeightInViewPixels(enum winrt::WindowsUdk::UI::Shell::TaskbarSize))"},
                 &TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_Original,
                 TaskbarConfiguration_GetIconHeightInViewPixels_taskbarSizeEnum_Hook,
             },
             {
+                // Pre-DynamicIconScaling.
                 {LR"(public: static double __cdecl winrt::Taskbar::implementation::TaskbarConfiguration::GetIconHeightInViewPixels(double))"},
                 &TaskbarConfiguration_GetIconHeightInViewPixels_double_Original,
                 TaskbarConfiguration_GetIconHeightInViewPixels_double_Hook,
@@ -1801,6 +2224,10 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
                 true,  // From Windows 11 version 22H2.
             },
 #ifdef _M_ARM64
+            // In ARM64, the TaskbarConfiguration::GetFrameSize function is
+            // inlined. As a workaround, hook
+            // TaskbarConfiguration::UpdateFrameSize which its inlined in and do
+            // some ugly assembly tinkering.
             {
                 {LR"(private: void __cdecl winrt::Taskbar::implementation::TaskbarConfiguration::UpdateFrameSize(void))"},
                 &TaskbarConfiguration_UpdateFrameSize_SymbolAddress,
@@ -1827,6 +2254,8 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
             {
                 {
                     LR"(public: __cdecl winrt::impl::consume_Windows_UI_Xaml_IFrameworkElement<struct winrt::Taskbar::implementation::TaskbarFrame>::Height(double)const )",
+
+                    // Windows 11 version 21H2.
                     LR"(public: void __cdecl winrt::impl::consume_Windows_UI_Xaml_IFrameworkElement<struct winrt::Taskbar::implementation::TaskbarFrame>::Height(double)const )",
                 },
                 &TaskbarFrame_Height_double_Original,
@@ -1911,13 +2340,16 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
                 true,  // From Windows 11 version 22H2.
             },
         };
+
     if (!HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks))) {
         Wh_Log(L"HookSymbols failed");
         return false;
     }
+
     if (TaskListButton_IconHeight_Original) {
         TaskListButton_IconHeight_InitOffsets();
     }
+
 #ifdef _M_ARM64
     if (TaskbarConfiguration_UpdateFrameSize_SymbolAddress) {
         TaskbarConfiguration_UpdateFrameSize_InitOffsets();
@@ -1927,6 +2359,7 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
             &TaskbarConfiguration_UpdateFrameSize_Original);
     }
 #endif
+
     if (SystemTrayController_UpdateFrameSize_SymbolAddress) {
         SystemTrayController_UpdateFrameSize_InitOffsets();
         WindhawkUtils::SetFunctionHook(
@@ -1934,21 +2367,27 @@ bool HookTaskbarViewDllSymbols(HMODULE module) {
             SystemTrayController_UpdateFrameSize_Hook,
             &SystemTrayController_UpdateFrameSize_Original);
     }
+
     if (TaskbarController_OnGroupingModeChanged_Original) {
         TaskbarController_OnGroupingModeChanged_InitOffsets();
     }
+
     if (TaskListButton_UpdateIconColumnDefinition_Original) {
         TaskListButton_UpdateIconColumnDefinition_InitOffsets();
     }
+
     constexpr UINT kDynamicIconScaling = 29785184;
     if (TaskbarConfiguration_GetIconHeightInViewPixels_method_Original &&
         IsOsFeatureEnabled(kDynamicIconScaling).value_or(true)) {
         g_hasDynamicIconScaling = true;
         Wh_Log(L"Dynamic icon scaling is enabled");
     }
+
     return true;
 }
+
 bool HookSearchUxUiDllSymbols(HMODULE module) {
+    // SearchUx.UI.dll
     WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {
         {
             {LR"(public: __cdecl winrt::impl::consume_Windows_Foundation_Collections_IMap<struct winrt::Windows::UI::Xaml::ResourceDictionary,struct winrt::Windows::Foundation::IInspectable,struct winrt::Windows::Foundation::IInspectable>::Lookup(struct winrt::Windows::Foundation::IInspectable const &)const )"},
@@ -1961,12 +2400,15 @@ bool HookSearchUxUiDllSymbols(HMODULE module) {
             SearchButtonBase_UpdateButtonPadding_Hook,
         },
     };
+
     if (!HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks))) {
         Wh_Log(L"HookSymbols failed");
         return false;
     }
+
     return true;
 }
+
 bool HookTaskbarDllSymbolsTBIconSize() {
     HMODULE module =
         LoadLibraryEx(L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -1974,13 +2416,16 @@ bool HookTaskbarDllSymbolsTBIconSize() {
         Wh_Log(L"Failed to load taskbar.dll");
         return false;
     }
+
     WindhawkUtils::SYMBOL_HOOK taskbarDllHooks[] = {
         {
+            // Pre-DynamicIconScaling.
             {LR"(void __cdecl IconUtils::GetIconSize(bool,enum IconUtils::IconType,struct tagSIZE *))"},
             &IconUtils_GetIconSize_Original,
             IconUtils_GetIconSize_Hook,
         },
         {
+            // Pre-DynamicIconScaling.
             {LR"(public: virtual bool __cdecl IconContainer::IsStorageRecreationRequired(class CCoSimpleArray<unsigned int,4294967294,class CSimpleArrayStandardCompareHelper<unsigned int> > const &,enum IconContainerFlags))"},
             &IconContainer_IsStorageRecreationRequired_Original,
             IconContainer_IsStorageRecreationRequired_Hook,
@@ -1992,16 +2437,19 @@ bool HookTaskbarDllSymbolsTBIconSize() {
             true,
         },
         {
+            // Pre-DynamicIconScaling.
             {LR"(public: virtual unsigned __int64 __cdecl CIconLoadingFunctions::GetClassLongPtrW(struct HWND__ *,int))"},
             &CIconLoadingFunctions_GetClassLongPtrW_Original,
             CIconLoadingFunctions_GetClassLongPtrW_Hook,
         },
         {
+            // Pre-DynamicIconScaling.
             {LR"(public: virtual int __cdecl CIconLoadingFunctions::SendMessageCallbackW(struct HWND__ *,unsigned int,unsigned __int64,__int64,void (__cdecl*)(struct HWND__ *,unsigned int,unsigned __int64,__int64),unsigned __int64))"},
             &CIconLoadingFunctions_SendMessageCallbackW_Original,
             CIconLoadingFunctions_SendMessageCallbackW_Hook,
         },
         {
+            // Pre-DynamicIconScaling.
             {LR"(static  ShellIconLoaderV2::LoadAsyncIcon$_ResumeCoro$1())"},
             &ShellIconLoaderV2_LoadAsyncIcon__ResumeCoro_Original,
             ShellIconLoaderV2_LoadAsyncIcon__ResumeCoro_Hook,
@@ -2017,22 +2465,28 @@ bool HookTaskbarDllSymbolsTBIconSize() {
             TrayUI__HandleSettingChange_Hook,
         },
     };
+
     if (!HookSymbols(module, taskbarDllHooks, ARRAYSIZE(taskbarDllHooks))) {
         Wh_Log(L"HookSymbols failed");
         return false;
     }
+
     return true;
 }
+
 HMODULE GetTaskbarViewModuleHandle() {
     HMODULE module = GetModuleHandle(L"Taskbar.View.dll");
     if (!module) {
         module = GetModuleHandle(L"ExplorerExtensions.dll");
     }
+
     return module;
 }
+
 HMODULE GetSearchUxUiModuleHandle() {
     return GetModuleHandle(L"SearchUx.UI.dll");
 }
+
 using LoadLibraryExW_t = decltype(&LoadLibraryExW);
 LoadLibraryExW_t LoadLibraryExW_Original;
 HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName,
@@ -2042,28 +2496,39 @@ HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName,
     if (!module) {
         return module;
     }
+
     if (!g_taskbarViewDllLoadedTBIconSize && GetTaskbarViewModuleHandle() == module &&
         !g_taskbarViewDllLoadedTBIconSize.exchange(true)) {
         Wh_Log(L"Loaded %s", lpLibFileName);
+
         if (HookTaskbarViewDllSymbols(module)) {
             Wh_ApplyHookOperations();
         }
     }
+
     if (!g_searchUxUiDllLoaded && GetSearchUxUiModuleHandle() == module &&
         !g_searchUxUiDllLoaded.exchange(true)) {
         Wh_Log(L"Loaded %s", lpLibFileName);
+
         if (HookSearchUxUiDllSymbols(module)) {
             Wh_ApplyHookOperations();
         }
     }
+
     return module;
 }
+
 BOOL Wh_ModInitTBIconSize() {
+    
+
     LoadSettingsTBIconSize();
+
     if (!HookTaskbarDllSymbolsTBIconSize()) {
         return FALSE;
     }
+
     bool delayLoadingNeeded = false;
+
     if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
         g_taskbarViewDllLoadedTBIconSize = true;
         if (!HookTaskbarViewDllSymbols(taskbarViewModule)) {
@@ -2073,6 +2538,7 @@ BOOL Wh_ModInitTBIconSize() {
         Wh_Log(L"Taskbar view module not loaded yet");
         delayLoadingNeeded = true;
     }
+
     if (HMODULE searchUxUiModule = GetSearchUxUiModuleHandle()) {
         g_searchUxUiDllLoaded = true;
         if (!HookSearchUxUiDllSymbols(searchUxUiModule)) {
@@ -2082,6 +2548,7 @@ BOOL Wh_ModInitTBIconSize() {
         Wh_Log(L"Search UX UI module not loaded yet");
         delayLoadingNeeded = true;
     }
+
     if (delayLoadingNeeded) {
         HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
         auto pKernelBaseLoadLibraryExW =
@@ -2091,47 +2558,68 @@ BOOL Wh_ModInitTBIconSize() {
                                            LoadLibraryExW_Hook,
                                            &LoadLibraryExW_Original);
     }
+
     WindhawkUtils::SetFunctionHook(SHAppBarMessage, SHAppBarMessage_Hook,
                                        &SHAppBarMessage_Original);
+
     WindhawkUtils::SetFunctionHook(SendMessageTimeoutW,
                                        SendMessageTimeoutW_Hook,
                                        &SendMessageTimeoutW_Original);
+
     return TRUE;
 }
+
 void Wh_ModAfterInitTBIconSize() {
+    
+
     if (!g_taskbarViewDllLoadedTBIconSize) {
         if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
             if (!g_taskbarViewDllLoadedTBIconSize.exchange(true)) {
                 Wh_Log(L"Got Taskbar.View.dll");
+
                 if (HookTaskbarViewDllSymbols(taskbarViewModule)) {
                     Wh_ApplyHookOperations();
                 }
             }
         }
     }
+
     if (!g_searchUxUiDllLoaded) {
         if (HMODULE searchUxUiModule = GetSearchUxUiModuleHandle()) {
             if (!g_searchUxUiDllLoaded.exchange(true)) {
                 Wh_Log(L"Got SearchUx.UI.dll");
+
                 if (HookSearchUxUiDllSymbols(searchUxUiModule)) {
                     Wh_ApplyHookOperations();
                 }
             }
         }
     }
+
     ApplySettingsTBIconSize(g_settings_tbiconsize.taskbarHeight);
 }
+
 void Wh_ModBeforeUninitTBIconSize() {
+    
+
     g_unloading = true;
+
     ApplySettingsTBIconSize(g_originalTaskbarHeight ? g_originalTaskbarHeight : 48);
 }
+
 void Wh_ModUninitTBIconSize() {
+    
+
     while (g_hookCallCounter > 0) {
         Sleep(100);
     }
 }
+
 void Wh_ModSettingsChangedTBIconSize() {
+    
+
     LoadSettingsTBIconSize();
+
     ApplySettingsTBIconSize(g_settings_tbiconsize.taskbarHeight);
 }
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -2154,13 +2642,17 @@ void Wh_ModAfterInitStartButtonPosition();
 bool InitializeDebounce();
 DispatcherTimer debounceTimer{nullptr};
 #include <windhawk_utils.h>
+
 #include <atomic>
 #include <functional>
 #include <string>
+
 #include <dwmapi.h>
 #include <roapi.h>
 #include <winstring.h>
+
 #undef GetCurrentTime
+
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
@@ -2169,7 +2661,9 @@ DispatcherTimer debounceTimer{nullptr};
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/base.h>
+
 using namespace winrt::Windows::UI::Xaml;
+
 struct {
     bool startMenuOnTheLeft;
 ;bool MoveFlyoutNotificationCenter=true;} g_settings_startbuttonposition;
@@ -2177,9 +2671,12 @@ enum class Target {
     Explorer,
     StartMenuExperienceHost,
 };
+
 Target g_target;
+
 std::atomic<bool> g_taskbarViewDllLoadedStartButtonPosition;
 thread_local bool g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride;
+
 HWND g_searchMenuWnd;
 int g_searchMenuOriginalX;
 HWND g_controlCenterWnd;
@@ -2193,22 +2690,32 @@ STDAPI GetDpiForMonitor(HMONITOR hmonitor,
                         UINT* dpiX,
                         UINT* dpiY);
 void* CTaskBand_ITaskListWndSite_vftable;
+
 void* CSecondaryTaskBand_ITaskListWndSite_vftable;
+
 using CTaskBand_GetTaskbarHost_t = void*(WINAPI*)(void* pThis, void** result);
 CTaskBand_GetTaskbarHost_t CTaskBand_GetTaskbarHost_Original;
+
 void* TaskbarHost_FrameHeight_Original;
+
 using CSecondaryTaskBand_GetTaskbarHost_t = void*(WINAPI*)(void* pThis,
                                                            void** result);
 CSecondaryTaskBand_GetTaskbarHost_t CSecondaryTaskBand_GetTaskbarHost_Original;
+
 using std__Ref_count_base__Decref_t = void(WINAPI*)(void* pThis);
 std__Ref_count_base__Decref_t std__Ref_count_base__Decref_Original;
+
 XamlRoot XamlRootFromTaskbarHostSharedPtr(void* taskbarHostSharedPtr[2]) {
     if (!taskbarHostSharedPtr[0] && !taskbarHostSharedPtr[1]) {
         return nullptr;
     }
+
     size_t taskbarElementIUnknownOffset = 0x48;
+
 #if defined(_M_X64)
     {
+        // 48:83EC 28 | sub rsp,28
+        // 48:83C1 48 | add rcx,48
         const BYTE* b = (const BYTE*)TaskbarHost_FrameHeight_Original;
         if (b[0] == 0x48 && b[1] == 0x83 && b[2] == 0xEC && b[4] == 0x48 &&
             b[5] == 0x83 && b[6] == 0xC1 && b[7] <= 0x7F) {
@@ -2218,24 +2725,32 @@ XamlRoot XamlRootFromTaskbarHostSharedPtr(void* taskbarHostSharedPtr[2]) {
         }
     }
 #elif defined(_M_ARM64)
+    // Just use the default offset which will hopefully work in most cases.
 #else
 #error "Unsupported architecture"
 #endif
+
     auto* taskbarElementIUnknown =
         *(IUnknown**)((BYTE*)taskbarHostSharedPtr[0] +
                       taskbarElementIUnknownOffset);
+
     FrameworkElement taskbarElement = nullptr;
     taskbarElementIUnknown->QueryInterface(winrt::guid_of<FrameworkElement>(),
                                            winrt::put_abi(taskbarElement));
+
     auto result = taskbarElement ? taskbarElement.XamlRoot() : nullptr;
+
     std__Ref_count_base__Decref_Original(taskbarHostSharedPtr[1]);
+
     return result;
 }
+
 XamlRoot GetTaskbarXamlRoot(HWND hTaskbarWnd) {
     HWND hTaskSwWnd = (HWND)GetProp(hTaskbarWnd, L"TaskbandHWND");
     if (!hTaskSwWnd) {
         return nullptr;
     }
+
     void* taskBand = (void*)GetWindowLongPtr(hTaskSwWnd, 0);
     void* taskBandForTaskListWndSite = taskBand;
     for (int i = 0; *(void**)taskBandForTaskListWndSite !=
@@ -2244,19 +2759,24 @@ XamlRoot GetTaskbarXamlRoot(HWND hTaskbarWnd) {
         if (i == 20) {
             return nullptr;
         }
+
         taskBandForTaskListWndSite = (void**)taskBandForTaskListWndSite + 1;
     }
+
     void* taskbarHostSharedPtr[2]{};
     CTaskBand_GetTaskbarHost_Original(taskBandForTaskListWndSite,
                                       taskbarHostSharedPtr);
+
     return XamlRootFromTaskbarHostSharedPtr(taskbarHostSharedPtr);
 }
+
 XamlRoot GetSecondaryTaskbarXamlRoot(HWND hSecondaryTaskbarWnd) {
     HWND hTaskSwWnd =
         (HWND)FindWindowEx(hSecondaryTaskbarWnd, nullptr, L"WorkerW", nullptr);
     if (!hTaskSwWnd) {
         return nullptr;
     }
+
     void* taskBand = (void*)GetWindowLongPtr(hTaskSwWnd, 0);
     void* taskBandForTaskListWndSite = taskBand;
     for (int i = 0; *(void**)taskBandForTaskListWndSite !=
@@ -2265,31 +2785,40 @@ XamlRoot GetSecondaryTaskbarXamlRoot(HWND hSecondaryTaskbarWnd) {
         if (i == 20) {
             return nullptr;
         }
+
         taskBandForTaskListWndSite = (void**)taskBandForTaskListWndSite + 1;
     }
+
     void* taskbarHostSharedPtr[2]{};
     CSecondaryTaskBand_GetTaskbarHost_Original(taskBandForTaskListWndSite,
                                                taskbarHostSharedPtr);
+
     return XamlRootFromTaskbarHostSharedPtr(taskbarHostSharedPtr);
 }
+
 using RunFromWindowThreadProc_t = void(WINAPI*)(void* parameter);
+
 bool RunFromWindowThread(HWND hWnd,
                          RunFromWindowThreadProc_t proc,
                          void* procParam) {
     static const UINT runFromWindowThreadRegisteredMsg =
         RegisterWindowMessage(L"Windhawk_RunFromWindowThread_" WH_MOD_ID);
+
     struct RUN_FROM_WINDOW_THREAD_PARAM {
         RunFromWindowThreadProc_t proc;
         void* procParam;
     };
+
     DWORD dwThreadId = GetWindowThreadProcessId(hWnd, nullptr);
     if (dwThreadId == 0) {
         return false;
     }
+
     if (dwThreadId == GetCurrentThreadId()) {
         proc(procParam);
         return true;
     }
+
     HHOOK hook = SetWindowsHookEx(
         WH_CALLWNDPROC,
         [](int nCode, WPARAM wParam, LPARAM lParam) -> LRESULT {
@@ -2301,21 +2830,27 @@ bool RunFromWindowThread(HWND hWnd,
                     param->proc(param->procParam);
                 }
             }
+
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
         },
         nullptr, dwThreadId);
     if (!hook) {
         return false;
     }
+
     RUN_FROM_WINDOW_THREAD_PARAM param;
     param.proc = proc;
     param.procParam = procParam;
     SendMessage(hWnd, runFromWindowThreadRegisteredMsg, 0, (LPARAM)&param);
+
     UnhookWindowsHookEx(hook);
+
     return true;
 }
+
 void ApplySettingsFromTaskbarThread() {
     Wh_Log(L"Applying settings");
+
     EnumThreadWindows(
         GetCurrentThreadId(),
         [](HWND hWnd, LPARAM lParam) -> BOOL {
@@ -2323,6 +2858,7 @@ void ApplySettingsFromTaskbarThread() {
             if (GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) == 0) {
                 return TRUE;
             }
+
             XamlRoot xamlRoot = nullptr;
             if (_wcsicmp(szClassName, L"Shell_TrayWnd") == 0) {
                 xamlRoot = GetTaskbarXamlRoot(hWnd);
@@ -2331,6 +2867,7 @@ void ApplySettingsFromTaskbarThread() {
             } else {
                 return TRUE;
             }
+
             if (!xamlRoot) {
   g_already_requested_debounce_initializing=false;
                 Wh_Log(L"Getting XamlRoot failed");
@@ -2360,20 +2897,25 @@ std::wstring monitorName = GetMonitorName(hWnd);
         },
         0);
 }
+
 void ApplySettingsStartButtonPosition(HWND hTaskbarWnd) {
     RunFromWindowThread(
-        hTaskbarWnd, [](void* pParam) {
-  ApplySettingsFromTaskbarThread(); }, 0);
+        hTaskbarWnd, [](void* pParam) { ApplySettingsFromTaskbarThread(); }, 0);
 }
+
 using IUIElement_Arrange_t =
     HRESULT(WINAPI*)(void* pThis, winrt::Windows::Foundation::Rect rect);
 IUIElement_Arrange_t IUIElement_Arrange_Original;
 HRESULT WINAPI IUIElement_Arrange_Hook_StartButtonPosition(void* pThis,
                                        winrt::Windows::Foundation::Rect rect) {
+    
+
     auto original = [=] { return IUIElement_Arrange_Original(pThis, rect); };
+
     if (!g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride || g_unloading) {
         return original();
     }
+
     FrameworkElement element = nullptr;
     ((IUnknown*)pThis)
         ->QueryInterface(winrt::guid_of<FrameworkElement>(),
@@ -2381,15 +2923,18 @@ HRESULT WINAPI IUIElement_Arrange_Hook_StartButtonPosition(void* pThis,
     if (!element) {
         return original();
     }
+
     auto className = winrt::get_class_name(element);
     if (className != L"Taskbar.ExperienceToggleButton") {
         return original();
     }
+
     auto automationId =
         Automation::AutomationProperties::GetAutomationId(element);
     if (automationId != L"StartButton") {
         return original();
     }
+
     auto taskbarFrameRepeater =
         Media::VisualTreeHelper::GetParent(element).as<FrameworkElement>();
     auto widgetElement =
@@ -2398,19 +2943,27 @@ HRESULT WINAPI IUIElement_Arrange_Hook_StartButtonPosition(void* pThis,
             if (childClassName != L"Taskbar.AugmentedEntryPointButton") {
                 return false;
             }
+
             if (child.Name() != L"AugmentedEntryPointButton") {
                 return false;
             }
+
             auto margin = child.Margin();
+
             auto offset = child.ActualOffset();
             if (offset.x != margin.Left || offset.y != 0) {
                 return false;
             }
+
             return true;
         });
+
     if (!widgetElement) {
-        element.Dispatcher().TryRunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High,[element]() {
+        element.Dispatcher().TryRunAsync(
+            winrt::Windows::UI::Core::CoreDispatcherPriority::High,
+            [element]() {
                 double width = element.ActualWidth();
+
                 double minX = std::numeric_limits<double>::infinity();
                 auto taskbarFrameRepeater =
                     Media::VisualTreeHelper::GetParent(element)
@@ -2420,12 +2973,15 @@ HRESULT WINAPI IUIElement_Arrange_Hook_StartButtonPosition(void* pThis,
                                       if (child == element) {
                                           return false;
                                       }
+
                                       auto offset = child.ActualOffset();
                                       if (offset.x >= 0 && offset.x < minX) {
                                           minX = offset.x;
                                       }
+
                                       return false;
                                   });
+
                 if (minX < width) {
                     Thickness margin = element.Margin();
                     element.Margin(margin);
@@ -2435,10 +2991,13 @@ HRESULT WINAPI IUIElement_Arrange_Hook_StartButtonPosition(void* pThis,
                 }
             });
     }
+
+    // Force the start button to have X = 0.
     winrt::Windows::Foundation::Rect newRect = rect;
     newRect.X = 0;
     return IUIElement_Arrange_Original(pThis, newRect);
 }
+
 using TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_t =
     HRESULT(WINAPI*)(void* pThis,
                      void* context,
@@ -2451,9 +3010,12 @@ HRESULT WINAPI TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook(
     void* context,
     winrt::Windows::Foundation::Size size,
     winrt::Windows::Foundation::Size* resultSize) {
+    
+
     [[maybe_unused]] static bool hooked = [] {
         Shapes::Rectangle rectangle;
         IUIElement element = rectangle;
+
         void** vtable = *(void***)winrt::get_abi(element);
         auto arrange = (IUIElement_Arrange_t)vtable[92];
         WindhawkUtils::SetFunctionHook(arrange, IUIElement_Arrange_Hook_StartButtonPosition,
@@ -2461,70 +3023,97 @@ HRESULT WINAPI TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook(
         Wh_ApplyHookOperations();
         return true;
     }();
+
     g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride = true;
+
     HRESULT ret = TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Original(
         pThis, context, size, resultSize);
+
     g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride = false;
+
     return ret;
 }
+
 using ExperienceToggleButton_UpdateButtonPadding_t = void(WINAPI*)(void* pThis);
 ExperienceToggleButton_UpdateButtonPadding_t
     ExperienceToggleButton_UpdateButtonPadding_Original_StartButtonPosition;
 void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook_StartButtonPosition(void* pThis) {
     ExperienceToggleButton_UpdateButtonPadding_Original(pThis);
+
     if (g_unloading) {
         return;
     }
+
     FrameworkElement toggleButtonElement = nullptr;
     ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
                                            winrt::put_abi(toggleButtonElement));
     if (!toggleButtonElement) {
         return;
     }
+
     auto panelElement =
         FindChildByName(toggleButtonElement, L"ExperienceToggleButtonRootPanel")
             .try_as<Controls::Grid>();
     if (!panelElement) {
         return;
     }
+
     auto className = winrt::get_class_name(toggleButtonElement);
     if (className == L"Taskbar.ExperienceToggleButton") {
         auto automationId = Automation::AutomationProperties::GetAutomationId(
             toggleButtonElement);
         if (automationId == L"StartButton") {
+            // Start button properties differ depending on whether Explorer is
+            // started with centered icons or left-aligned icons. This seems to
+            // be a bug in Explorer. Compare the start button in these two
+            // cases:
+            // 1. Left-align in settings, restart Explorer.
+            // 2. Center-align in settings, restart Explorer, left-align.
+            //
+            // You can see that in the second case, the start button lacks the
+            // padding on the left.
+            //
+            // This workaround adds this padding.
             if (panelElement.Width() == 45) {
                 panelElement.Width(55);
             }
+
             if (panelElement.Padding() == Thickness{2, 4, 2, 4}) {
                 panelElement.Padding(Thickness{12, 4, 2, 4});
             }
         }
     }
 }
+
 using AugmentedEntryPointButton_UpdateButtonPadding_t =
     void(WINAPI*)(void* pThis);
 void WINAPI AugmentedEntryPointButton_UpdateButtonPadding_Hook_StartButtonPosition(void* pThis) {
     AugmentedEntryPointButton_UpdateButtonPadding_Original(pThis);
+
     if (g_unloading) {
         return;
     }
+
     FrameworkElement button = nullptr;
     ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
                                            winrt::put_abi(button));
     if (!button) {
         return;
     }
+
     button.Dispatcher().TryRunAsync(
         winrt::Windows::UI::Core::CoreDispatcherPriority::High, [button]() {
             auto offset = button.ActualOffset();
             if (offset.x != 0 || offset.y != 0) {
                 return;
             }
+
             auto margin = button.Margin();
             margin.Left = 44;
             button.Margin(margin);
         });
 }
+
 using TrayUI__Hide_t = void(WINAPI*)(void* pThis);
 TrayUI__Hide_t TrayUI__Hide_Original;
 void WINAPI TrayUI__Hide_Hook(void* pThis) {
@@ -2624,14 +3213,17 @@ void WINAPI CTaskBand_RemoveIcon_WithArgs_Hook(void* pThis, ITaskItem* param1) {
   CTaskBand_RemoveIcon_WithArgs_Original(pThis, param1);
   ApplySettingsFromTaskbarThreadIfRequired();
 }
+
 using ITaskbarSettings_get_Alignment_t = HRESULT(WINAPI*)(void* pThis, int* alignment);
 ITaskbarSettings_get_Alignment_t ITaskbarSettings_get_Alignment_Original;
 HRESULT WINAPI ITaskbarSettings_get_Alignment_Hook(void* pThis, int* alignment) {
   HRESULT ret = ITaskbarSettings_get_Alignment_Original(pThis, alignment);
   Wh_Log(L"Method called: ITaskbarSettings_get_Alignment_Hook alignment: %d", *alignment);
+
   if (SUCCEEDED(ret)) {
     *alignment = 1;
   }
+
   return ret;
 }
 #include <windowsx.h>
@@ -2647,6 +3239,7 @@ HRESULT WINAPI CTaskListWnd_ComputeJumpViewPosition_Hook(void* pThis, void* task
   point->X = pt.x;
   return ret;
 }
+
 using TrayUI__OnDPIChanged_WithoutArgs_t = void(WINAPI*)(void* pThis);
 TrayUI__OnDPIChanged_WithoutArgs_t TrayUI__OnDPIChanged_WithoutArgs_Original;
 void WINAPI TrayUI__OnDPIChanged_WithoutArgs_Hook(void* pThis) {
@@ -2660,8 +3253,11 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         Wh_Log(L"Failed to load taskbar.dll");
         return false;
     }
+
     WindhawkUtils::SYMBOL_HOOK taskbarDllHooks[] = {{{LR"(public: virtual void __cdecl CTaskBand::RemoveIcon(struct ITaskItem *))"}, &CTaskBand_RemoveIcon_WithArgs_Original, CTaskBand_RemoveIcon_WithArgs_Hook},
+
     {{LR"(protected: void __cdecl CTaskBand::_UpdateItemIcon(struct ITaskGroup *,struct ITaskItem *))"}, &CTaskBand__UpdateItemIcon_WithArgs_Original, CTaskBand__UpdateItemIcon_WithArgs_Hook},
+
     {
         {LR"(protected: static __int64 __cdecl CImpWndProc::s_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
         &CImpWndProc__WndProc_Original,
@@ -2682,32 +3278,38 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         &CTaskBand__WndProc_Original,
         CTaskBand__WndProc_Hook,
     },
+
     {
         {LR"(protected: virtual __int64 __cdecl CTaskListWnd::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
         &CTaskListWnd__WndProc_Original,
         CTaskListWnd__WndProc_Hook,
     },
+
     /////////////////////////////////////
     {
         {LR"(protected: long __cdecl CTaskBand::_InsertItem(struct HWND__ *,struct ITaskItem * *,struct HWND__ *,struct HWND__ *))"},
         &CTaskBand__InsertItem_Original,
         CTaskBand__InsertItem_Hook,
     },
+
     {
         {LR"(protected: void __cdecl CTaskBand::_UpdateAllIcons(void))"},
         &CTaskBand__UpdateAllIcons_Original,
         CTaskBand__UpdateAllIcons_Hook,
     },
+
     {
         {LR"(public: virtual void __cdecl CTaskBand::TaskOrderChanged(struct ITaskGroup *,int))"},
         &CTaskBand__TaskOrderChanged_Original,
         CTaskBand__TaskOrderChanged_Hook,
     },
+
     {
         {LR"(protected: void __cdecl CTaskBand::_ProcessWindowDestroyed(struct HWND__ *))"},
         &CTaskBand__ProcessWindowDestroyed_Original,
         CTaskBand__ProcessWindowDestroyed_Hook,
     },
+
     {
         {LR"(public: void __cdecl TrayUI::_Hide(void))"},
         &TrayUI__Hide_Original,
@@ -2718,6 +3320,7 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         &CSecondaryTray__AutoHide_Original,
         CSecondaryTray__AutoHide_Hook,
     },
+
     {
         {LR"(public: virtual __int64 __cdecl TrayUI::WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64,bool *))"},
         &TrayUI_WndProc_Original,
@@ -2739,6 +3342,7 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         CTaskListWnd_ComputeJumpViewPosition_Hook,
     },
     {{LR"(public: void __cdecl TrayUI::_OnDPIChanged(void))"}, &TrayUI__OnDPIChanged_WithoutArgs_Original, TrayUI__OnDPIChanged_WithoutArgs_Hook},
+
         {
             {LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"},
             &CTaskBand_ITaskListWndSite_vftable,
@@ -2764,22 +3368,28 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
             &std__Ref_count_base__Decref_Original,
         },
     };
+
     return HookSymbols(module, taskbarDllHooks, ARRAYSIZE(taskbarDllHooks));
 }
+
 using TaskbarTelemetry_StartItemEntranceAnimation_t = void(WINAPI*)(const bool&);
 static TaskbarTelemetry_StartItemEntranceAnimation_t orig_StartItemEntranceAnimation = nullptr;
+
 using TaskbarTelemetry_StartItemPlateEntranceAnimation_t = void(WINAPI*)(const bool&);
 static TaskbarTelemetry_StartItemPlateEntranceAnimation_t orig_StartItemPlateEntranceAnimation = nullptr;
+
 void WINAPI Hook_StartItemEntranceAnimation_call(const bool& b) {
   Wh_Log(L"[Hook] TaskbarTelemetry::StartItemEntranceAnimation(%d)", b);
   orig_StartItemEntranceAnimation(b);
   ApplySettingsDebounced(50);
 }
+
 void WINAPI Hook_StartItemPlateEntranceAnimation_call(const bool& b) {
   Wh_Log(L"[Hook] TaskbarTelemetry::StartItemPlateEntranceAnimation(%d)", b);
   orig_StartItemPlateEntranceAnimation(b);
   ApplySettingsDebounced(50);
 }
+
 using TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_t = void(WINAPI*)(void* pThis);
 TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_t TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original;
 static void WINAPI TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Hook(void* pThis) {
@@ -2788,6 +3398,7 @@ static void WINAPI TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_
   ApplySettingsDebounced(300);
   return;
 }
+
 using TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_t = void(WINAPI*)(void* pThis);
 TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_t TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original;
 static void WINAPI TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook(void* pThis) {
@@ -2797,10 +3408,16 @@ static void WINAPI TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook
   return;
 }
 bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {
+    // Taskbar.View.dll
     WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {{{LR"(public: static void __cdecl TaskbarTelemetry::StartItemEntranceAnimation<bool const &>(bool const &))"}, &orig_StartItemEntranceAnimation, Hook_StartItemEntranceAnimation_call},
+
     {{LR"(public: static void __cdecl TaskbarTelemetry::StartItemPlateEntranceAnimation<bool const &>(bool const &))"}, &orig_StartItemPlateEntranceAnimation, Hook_StartItemPlateEntranceAnimation_call},
+
     {{LR"(public: static void __cdecl TaskbarTelemetry::StartHideAnimationCompleted(void))"}, &TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original, TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook},
+
     {{LR"(public: static void __cdecl TaskbarTelemetry::StartEntranceAnimationCompleted(void))"}, &TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original, TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Hook},
+
+
         {
             {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayout,struct winrt::Microsoft::UI::Xaml::Controls::IVirtualizingLayoutOverrides>::ArrangeOverride(void *,struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
             &TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Original,
@@ -2817,17 +3434,20 @@ bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {
             AugmentedEntryPointButton_UpdateButtonPadding_Hook_StartButtonPosition,
         },
     };
+
     return HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks));
 }
 void HandleLoadedModuleIfTaskbarView(HMODULE module, LPCWSTR lpLibFileName) {
     if (!g_taskbarViewDllLoadedStartButtonPosition && GetTaskbarViewModuleHandle() == module &&
         !g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) {
         Wh_Log(L"Loaded %s", lpLibFileName);
+
         if (HookTaskbarViewDllSymbols(module)) {
             Wh_ApplyHookOperations();
         }
     }
 }
+
 using LoadLibraryExW_t = decltype(&LoadLibraryExW);
 HMODULE WINAPI LoadLibraryExW_Hook_StartButtonPosition(LPCWSTR lpLibFileName,
                                    HANDLE hFile,
@@ -2836,25 +3456,32 @@ HMODULE WINAPI LoadLibraryExW_Hook_StartButtonPosition(LPCWSTR lpLibFileName,
     if (module) {
         HandleLoadedModuleIfTaskbarView(module, lpLibFileName);
     }
+
     return module;
 }
+
 std::wstring GetProcessFileName(DWORD dwProcessId) {
     HANDLE hProcess =
         OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, dwProcessId);
     if (!hProcess) {
         return std::wstring{};
     }
+
     WCHAR processPath[MAX_PATH];
+
     DWORD dwSize = ARRAYSIZE(processPath);
     if (!QueryFullProcessImageName(hProcess, 0, processPath, &dwSize)) {
         CloseHandle(hProcess);
         return std::wstring{};
     }
+
     CloseHandle(hProcess);
+
     PCWSTR processFileNameUpper = wcsrchr(processPath, L'\\');
     if (!processFileNameUpper) {
         return std::wstring{};
     }
+
     processFileNameUpper++;
     return processFileNameUpper;
 }
@@ -2874,14 +3501,18 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         return DwmSetWindowAttribute_Original(hwnd, dwAttribute, pvAttribute,
                                               cbAttribute);
     };
+
     if (dwAttribute != DWMWA_CLOAK || cbAttribute != sizeof(BOOL)) {
         return original();
     }
+
     BOOL cloak = *(BOOL*)pvAttribute;
     if (cloak) {
         return original();
     }
+
     Wh_Log(L"> %08X", (DWORD)(DWORD_PTR)hwnd);
+
     DWORD processId = 0;
     if (!hwnd || !GetWindowThreadProcessId(hwnd, &processId)) {
         return original();
@@ -2894,6 +3525,7 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         SearchHost,ShellExperienceHost,
     };
     DwmTarget target;
+
     if (_wcsicmp(processFileName.c_str(), L"SearchHost.exe") == 0) {
         target = DwmTarget::SearchHost;
     } else if (_wcsicmp(processFileName.c_str(), L"ShellExperienceHost.exe") == 0) { 
@@ -2901,10 +3533,13 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
     } else {
         return original();
     }
+
     HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
     UINT monitorDpiX = 96;
     UINT monitorDpiY = 96;
     GetDpiForMonitor(monitor, MDT_DEFAULT, &monitorDpiX, &monitorDpiY);
+
     MONITORINFO monitorInfo{
         .cbSize = sizeof(MONITORINFO),
     };
@@ -2916,6 +3551,7 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
     if (!GetWindowRect(hwnd, &targetRect)) {
         return original();
     }
+
     int x = targetRect.left;
     int y = targetRect.top;
     int cx = targetRect.right - targetRect.left;
@@ -2924,11 +3560,15 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
       IsNotificationCenterWindowCandidate(hwnd, processFileName,
                         windowClassName, x, cx);
     if (target == DwmTarget::SearchHost) {
+        // Only change x.
         int xNew;
+
         if (g_settings_startbuttonposition.startMenuOnTheLeft) {
+            // Not centered or already changed.
             if (x == monitorInfo.rcWork.left) {
                 return original();
             }
+
             xNew = monitorInfo.rcWork.left;
             g_searchMenuWnd = hwnd;
             g_searchMenuOriginalX = x;
@@ -2936,13 +3576,16 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
             if (!g_searchMenuOriginalX) {
                 return original();
             }
+
             xNew = g_searchMenuOriginalX;
             g_searchMenuWnd = nullptr;
             g_searchMenuOriginalX = 0;
         }
+
         if (xNew == x) {
             return original();
         }
+
         x = xNew;
     }
     else if (target == DwmTarget::ShellExperienceHost) {
@@ -2976,9 +3619,12 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         return original();
     }
     SetWindowPos(hwnd, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
+
     return original();
 }
+
 namespace StartMenuUI {
+
 bool g_applyStylePending;
 bool g_inApplyStyle;
 std::optional<double> g_previousCanvasLeft;
@@ -2988,34 +3634,43 @@ int64_t g_canvasLeftPropertyChangedToken;
 std::optional<HorizontalAlignment> g_previousHorizontalAlignment;
 winrt::event_token g_layoutUpdatedToken;
 winrt::event_token g_visibilityChangedToken;
+
 HWND GetCoreWnd() {
     struct ENUM_WINDOWS_PARAM {
         HWND* hWnd;
     };
+
     HWND hWnd = nullptr;
     ENUM_WINDOWS_PARAM param = {&hWnd};
     EnumWindows(
         [](HWND hWnd, LPARAM lParam) -> BOOL {
             ENUM_WINDOWS_PARAM& param = *(ENUM_WINDOWS_PARAM*)lParam;
+
             DWORD dwProcessId = 0;
             if (!GetWindowThreadProcessId(hWnd, &dwProcessId) ||
                 dwProcessId != GetCurrentProcessId()) {
                 return TRUE;
             }
+
             WCHAR szClassName[32];
             if (GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) == 0) {
                 return TRUE;
             }
+
             if (_wcsicmp(szClassName, L"Windows.UI.Core.CoreWindow") == 0) {
                 *param.hWnd = hWnd;
                 return FALSE;
             }
+
             return TRUE;
         },
         (LPARAM)&param);
+
     return hWnd;
 }
+
 void ApplyStyle();
+
 void ApplyStyleClassicStartMenu(FrameworkElement content, HMONITOR monitor) {
     FrameworkElement startSizingFrame =
         FindChildByClassName(content, L"StartDocked.StartSizingFrame");
@@ -3023,6 +3678,7 @@ void ApplyStyleClassicStartMenu(FrameworkElement content, HMONITOR monitor) {
         Wh_Log(L"Failed to find StartDocked.StartSizingFrame");
         return;
     }
+
     if (g_unloading) {
         if (g_previousCanvasLeft.has_value()) {
             Wh_Log(L"Restoring Canvas.Left to %f",
@@ -3033,17 +3689,29 @@ void ApplyStyleClassicStartMenu(FrameworkElement content, HMONITOR monitor) {
     } else {
         if (!g_previousCanvasLeft.has_value()) {
             double canvasLeft = Controls::Canvas::GetLeft(startSizingFrame);
+            // The value might be zero when not yet initialized.
             if (canvasLeft) {
                 g_previousCanvasLeft = canvasLeft;
             }
         }
+
         constexpr int kStartMenuMargin = 12;
+
         double newLeft = kStartMenuMargin;
+
         Wh_Log(L"Setting Canvas.Left to %f", newLeft);
         Controls::Canvas::SetLeft(startSizingFrame, newLeft);
+
+        // Subscribe to Canvas.Top and Canvas.Left property changes to apply
+        // custom styles right when that happens. Without it, the start menu may
+        // end up truncated. A simple reproduction is to open the start menu on
+        // different monitors, each with a different resolution/DPI/taskbar
+        // side.
         if (!g_startSizingFrameWeakRef.get()) {
             auto startSizingFrameDo = startSizingFrame.as<DependencyObject>();
+
             g_startSizingFrameWeakRef = startSizingFrameDo;
+
             g_canvasTopPropertyChangedToken =
                 startSizingFrameDo.RegisterPropertyChangedCallback(
                     Controls::Canvas::TopProperty(),
@@ -3055,6 +3723,7 @@ void ApplyStyleClassicStartMenu(FrameworkElement content, HMONITOR monitor) {
                             ApplyStyle();
                         }
                     });
+
             g_canvasLeftPropertyChangedToken =
                 startSizingFrameDo.RegisterPropertyChangedCallback(
                     Controls::Canvas::LeftProperty(),
@@ -3069,12 +3738,14 @@ void ApplyStyleClassicStartMenu(FrameworkElement content, HMONITOR monitor) {
         }
     }
 }
+
 void ApplyStyleRedesignedStartMenu(FrameworkElement content) {
     FrameworkElement frameRoot = FindChildByName(content, L"FrameRoot");
     if (!frameRoot) {
         Wh_Log(L"Failed to find Start menu frame root");
         return;
     }
+
     if (g_unloading) {
         frameRoot.HorizontalAlignment(g_previousHorizontalAlignment.value_or(
             HorizontalAlignment::Center));
@@ -3082,18 +3753,25 @@ void ApplyStyleRedesignedStartMenu(FrameworkElement content) {
         if (!g_previousHorizontalAlignment) {
             g_previousHorizontalAlignment = frameRoot.HorizontalAlignment();
         }
+
         frameRoot.HorizontalAlignment(HorizontalAlignment::Left);
     }
 }
+
 void ApplyStyle() {
     g_inApplyStyle = true;
+
     HWND coreWnd = GetCoreWnd();
     HMONITOR monitor = MonitorFromWindow(coreWnd, MONITOR_DEFAULTTONEAREST);
+
     Wh_Log(L"Applying Start menu style for monitor %p", monitor);
+
     auto window = Window::Current();
     FrameworkElement content = window.Content().as<FrameworkElement>();
+
     winrt::hstring contentClassName = winrt::get_class_name(content);
     Wh_Log(L"Start menu content class name: %s", contentClassName.c_str());
+
     if (contentClassName == L"Windows.UI.Xaml.Controls.Canvas") {
         ApplyStyleClassicStartMenu(content, monitor);
     } else if (contentClassName == L"StartMenu.StartBlendedFlexFrame") {
@@ -3101,16 +3779,20 @@ void ApplyStyle() {
     } else {
         Wh_Log(L"Error: Unsupported Start menu content class name");
     }
+
     g_inApplyStyle = false;
 }
+
 void Init() {
     if (g_layoutUpdatedToken) {
         return;
     }
+
     auto window = Window::Current();
     if (!window) {
         return;
     }
+
     if (!g_visibilityChangedToken) {
         g_visibilityChangedToken = window.VisibilityChanged(
             [](winrt::Windows::Foundation::IInspectable const& sender,
@@ -3122,10 +3804,12 @@ void Init() {
                 }
             });
     }
+
     auto contentUI = window.Content();
     if (!contentUI) {
         return;
     }
+
     auto content = contentUI.as<FrameworkElement>();
     g_layoutUpdatedToken = content.LayoutUpdated(
         [](winrt::Windows::Foundation::IInspectable const&,
@@ -3135,27 +3819,34 @@ void Init() {
                 ApplyStyle();
             }
         });
+
     ApplyStyle();
 }
+
 void Uninit() {
     if (!g_layoutUpdatedToken) {
         return;
     }
+
     auto window = Window::Current();
     if (!window) {
         return;
     }
+
     if (g_visibilityChangedToken) {
         window.VisibilityChanged(g_visibilityChangedToken);
         g_visibilityChangedToken = {};
     }
+
     auto contentUI = window.Content();
     if (!contentUI) {
         return;
     }
+
     auto content = contentUI.as<FrameworkElement>();
     content.LayoutUpdated(g_layoutUpdatedToken);
     g_layoutUpdatedToken = {};
+
     auto startSizingFrameDo = g_startSizingFrameWeakRef.get();
     if (startSizingFrameDo) {
         if (g_canvasTopPropertyChangedToken) {
@@ -3164,6 +3855,7 @@ void Uninit() {
                 g_canvasTopPropertyChangedToken);
             g_canvasTopPropertyChangedToken = 0;
         }
+
         if (g_canvasLeftPropertyChangedToken) {
             startSizingFrameDo.UnregisterPropertyChangedCallback(
                 Controls::Canvas::LeftProperty(),
@@ -3171,23 +3863,30 @@ void Uninit() {
             g_canvasLeftPropertyChangedToken = 0;
         }
     }
+
     g_startSizingFrameWeakRef = nullptr;
+
     ApplyStyle();
 }
+
 void SettingsChanged() {
     ApplyStyle();
 }
+
 using RoGetActivationFactory_t = decltype(&RoGetActivationFactory);
 RoGetActivationFactory_t RoGetActivationFactory_Original;
 HRESULT WINAPI RoGetActivationFactory_Hook(HSTRING activatableClassId,
                                            REFIID iid,
                                            void** factory) {
     thread_local static bool isInHook;
+
     if (isInHook) {
         return RoGetActivationFactory_Original(activatableClassId, iid,
                                                factory);
     }
+
     isInHook = true;
+
     if (wcscmp(WindowsGetStringRawBuffer(activatableClassId, nullptr),
                L"Windows.UI.Xaml.Hosting.XamlIsland") == 0) {
         try {
@@ -3197,12 +3896,17 @@ HRESULT WINAPI RoGetActivationFactory_Hook(HSTRING activatableClassId,
             Wh_Log(L"Error %08X", hr);
         }
     }
+
     HRESULT ret =
         RoGetActivationFactory_Original(activatableClassId, iid, factory);
+
     isInHook = false;
+
     return ret;
 }
+
 }  // namespace StartMenuUI
+
 void RestoreMenuPositions() {
     if (g_searchMenuWnd && g_searchMenuOriginalX) {
         RECT rect;
@@ -3211,23 +3915,31 @@ void RestoreMenuPositions() {
             int y = rect.top;
             int cx = rect.right - rect.left;
             int cy = rect.bottom - rect.top;
+
             if (g_searchMenuOriginalX != x) {
                 x = g_searchMenuOriginalX;
                 SetWindowPos(g_searchMenuWnd, nullptr, x, y, cx, cy,
                              SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
+
         g_searchMenuWnd = nullptr;
         g_searchMenuOriginalX = 0;
     }
 }
+
 void LoadSettingsStartButtonPosition() {
     g_settings_startbuttonposition.startMenuOnTheLeft = Wh_GetIntSetting(L"MoveFlyoutStartMenu");
 g_settings_startbuttonposition.MoveFlyoutNotificationCenter = Wh_GetIntSetting(L"MoveFlyoutNotificationCenter");
 }
+
 BOOL Wh_ModInitStartButtonPosition() {
+    
+
     LoadSettingsStartButtonPosition();
+
     g_target = Target::Explorer;
+
     WCHAR moduleFilePath[MAX_PATH];
     switch (
         GetModuleFileName(nullptr, moduleFilePath, ARRAYSIZE(moduleFilePath))) {
@@ -3235,6 +3947,7 @@ BOOL Wh_ModInitStartButtonPosition() {
         case ARRAYSIZE(moduleFilePath):
             Wh_Log(L"GetModuleFileName failed");
             break;
+
         default:
             if (PCWSTR moduleFileName = wcsrchr(moduleFilePath, L'\\')) {
                 moduleFileName++;
@@ -3247,10 +3960,12 @@ BOOL Wh_ModInitStartButtonPosition() {
             }
             break;
     }
+
     if (g_target == Target::StartMenuExperienceHost) {
         if (!g_settings_startbuttonposition.startMenuOnTheLeft) {
             return FALSE;
         }
+
         HMODULE winrtModule =
             GetModuleHandle(L"api-ms-win-core-winrt-l1-1-0.dll");
         auto pRoGetActivationFactory =
@@ -3259,11 +3974,14 @@ BOOL Wh_ModInitStartButtonPosition() {
         WindhawkUtils::SetFunctionHook(
             pRoGetActivationFactory, StartMenuUI::RoGetActivationFactory_Hook,
             &StartMenuUI::RoGetActivationFactory_Original);
+
         return TRUE;
     }
+
     if (!HookTaskbarDllSymbolsStartButtonPosition()) {
         return FALSE;
     }
+
     if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
         g_taskbarViewDllLoadedStartButtonPosition = true;
         if (!HookTaskbarViewDllSymbols(taskbarViewModule)) {
@@ -3271,6 +3989,7 @@ BOOL Wh_ModInitStartButtonPosition() {
         }
     } else {
         Wh_Log(L"Taskbar view module not loaded yet");
+
         HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
         auto pKernelBaseLoadLibraryExW =
             (decltype(&LoadLibraryExW))GetProcAddress(kernelBaseModule,
@@ -3279,6 +3998,7 @@ BOOL Wh_ModInitStartButtonPosition() {
                                        LoadLibraryExW_Hook_StartButtonPosition,
                                        &LoadLibraryExW_Original);
     }
+
     HMODULE dwmapiModule =
         LoadLibraryEx(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (dwmapiModule) {
@@ -3291,20 +4011,26 @@ BOOL Wh_ModInitStartButtonPosition() {
                                            &DwmSetWindowAttribute_Original);
         }
     }
+
     return TRUE;
 }
+
 void Wh_ModAfterInitStartButtonPosition() {
+    
+
     if (g_target == Target::Explorer) {
         if (!g_taskbarViewDllLoadedStartButtonPosition) {
             if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
                 if (!g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) {
                     Wh_Log(L"Got Taskbar.View.dll");
+
                     if (HookTaskbarViewDllSymbols(taskbarViewModule)) {
                         Wh_ApplyHookOperations();
                     }
                 }
             }
         }
+
         HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
         if (hTaskbarWnd) {
             ApplySettingsStartButtonPosition(hTaskbarWnd);
@@ -3314,13 +4040,16 @@ void Wh_ModAfterInitStartButtonPosition() {
         if (hCoreWnd) {
             Wh_Log(L"Initializing - Found core window");
             RunFromWindowThread(
-                hCoreWnd, [](PVOID) {
-  StartMenuUI::Init(); }, nullptr);
+                hCoreWnd, [](PVOID) { StartMenuUI::Init(); }, nullptr);
         }
     }
 }
+
 void Wh_ModBeforeUninitStartButtonPosition() {
+    
+
     g_unloading = true;
+
     if (g_target == Target::Explorer) {
         HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
         if (hTaskbarWnd) {
@@ -3331,12 +4060,14 @@ void Wh_ModBeforeUninitStartButtonPosition() {
         if (hCoreWnd) {
             Wh_Log(L"Uninitializing - Found core window");
             RunFromWindowThread(
-                hCoreWnd, [](PVOID) {
-  StartMenuUI::Uninit(); }, nullptr);
+                hCoreWnd, [](PVOID) { StartMenuUI::Uninit(); }, nullptr);
         }
     }
 }
+
 void Wh_ModUninitStartButtonPosition() {
+    
+
     if (g_target == Target::Explorer) {
         RestoreMenuPositions();
     }
@@ -3345,20 +4076,23 @@ BOOL Wh_ModSettingsChangedStartButtonPosition() {
     if (g_target == Target::Explorer) {
         RestoreMenuPositions();
     }
+
     LoadSettingsStartButtonPosition();
+
     if (g_target == Target::StartMenuExperienceHost) {
         if (!g_settings_startbuttonposition.startMenuOnTheLeft) {
             return FALSE;
         }
+
         HWND hCoreWnd = StartMenuUI::GetCoreWnd();
         if (hCoreWnd) {
             Wh_Log(L"Applying settings - Found core window");
             RunFromWindowThread(
-                hCoreWnd, [](PVOID) {
-  StartMenuUI::SettingsChanged(); },
+                hCoreWnd, [](PVOID) { StartMenuUI::SettingsChanged(); },
                 nullptr);
         }
     }
+
     return TRUE;
 }
 /////////////////////////////////////////////////////////////////////////////////////

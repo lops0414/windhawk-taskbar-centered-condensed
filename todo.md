@@ -19,24 +19,37 @@ assembled-mod.cpp是由运行assemble-mod.py得到，a_taskbar-icon-size.wh.cpp�
 后续通过.patch直接生成等效的正则替换代码用于对齐原作者的正则替换方式
 
 完成情况：
-目标已达成：python assemble-mod.py 生成的 assembled-mod.cpp 与 assembled-mod-used-clean.cpp
-逐字节一致（sha256 5707ebfb…b4f9），连续两次运行结果不变。
+验收标准：python assemble-mod.py 生成的 assembled-mod.cpp 与你正在用的
+assembled-mod-used.cpp 编译结果等效（不要求逐字节相同）。用 clang 词法流比对，
+两边 token 数 30728、完全一致，因此可直接无缝替换。文本行数不同（5957 vs 5890）
+只是因为未改动区域保留了上游的换行、缩进和注释。
 
 工具（tools/）：
-- clean_dotlogs.py <input> <output>：一次性把参考产物里的 Wh_Log(L"."); 全部清掉，借
-  clang-apply-replacements 做偏移安全删除并保留原始行布局；路径全部走命令行，脚本里
-  没有 assembled-mod-used.cpp 字面量。
-- align_parts.py [--write]：从干净目标里把 6 个纯拼接段切回 mod-parts/*.cpp。
-- check_assembled.py：逐字节比对 assembled-mod.cpp 与干净目标，按段统计 hunk。
-- make_patch.py [--write]：从「下载+通用改名」的中间态与当前 .wh.cpp 重新生成 patch。
-- patch_to_regex.py <patch>：把 patch 的每个 hunk 生成等效的正则替换步骤，已验证
-  能逐字节重建打补丁后的文件（a 80 步、b 37 步）。
+- check_ast.py [generated] [reference]：主验收。先尝试 clang 真 AST dump，本仓库缺
+  Windhawk/C++/WinRT 头时自动降级为 clang -cc1 -dump-raw-tokens 的 token 流比对；
+  比较前会先剥掉两边故意丢弃的 Wh_Log(L"."); 。逐 token 相等即 EQUIVALENT。
+- make_patch.py [--write]：生成/重建 patch。只把 token 流真的不同的 hunk 写进 patch，
+  纯格式、纯注释、占位日志的 hunk 自动忽略；写完会自己 git apply --check 并验证
+  打出来的文件与参考 token 一致。
+- clean_dotlogs.py <input> <output>：一次性清掉参考产物里的 Wh_Log(L".");（clang
+  -apply-replacements 做偏移安全删除），路径走命令行，脚本里没有 assembled-mod-used.cpp。
+- align_parts.py [--write]：从干净参考里把 6 个纯拼接段切回 mod-parts/*.cpp。
+- check_assembled.py：纯文本差异报告（诊断用，不是验收标准）。
+- patch_to_regex.py <patch>：把 patch 的每个 hunk 生成等效的查找/替换步骤，已验证能
+  逐字节重建打补丁后的文件（当前 a 1 步、b 19 步）。
+
+patch 规模（只装真实代码改动）：
+- a_taskbar-icon-size.wh.cpp.patch：+16 -6，1 个 hunk（LoadSettings 重写），忽略 389 个
+  纯格式 hunk。
+- b_taskbar-start-button-position.wh.cpp.patch：+95 -181，19 个 hunk（通知中心/控制中心
+  支持、StartMenuUI 定位、重复 helper 删除等），忽略 229 个纯格式 hunk。
 
 生成器现状：
 - @version 由 assemble-mod.py 的 LOCKED_VERSION 锁定（可用 --version 覆盖），不再自增。
-- 不再插入 Wh_Log(L".")；不再折叠空行；段与段之间按参考产物用单个换行连接。
-- 两个依赖 mod 改为 patch 驱动（dependencies/patches/*.wh.cpp.patch），download →
-  通用改名 → save → git apply patch；旧的 format_content 正则屎山已删除。
-- 副作用：只服务于旧正则流程的 mod-parts/{taskbar-states,g_settings,top-level-variables}.cpp
-  与 mod-parts/hooks/*.cpp 现在不再参与生成（内容已固化进 patch）。要改这两块内容时，
-  直接改 dependencies/modified-dependencies/*.wh.cpp 后运行 tools/make_patch.py --write。
+- 不插入 Wh_Log(L".")、不折叠空行、不重排缩进：格式一律沿用上游，patch 只改动代码。
+- 两个依赖 mod 的流程：download → 通用改名 → 注入 mod-parts → 与装配期一致的符号替换
+  → save → git apply patch。旧的 format_content 正则屎山已删除。
+- mod-parts/{taskbar-states,g_settings,top-level-variables}.cpp 与 hooks/*.cpp 重新参与
+  生成（由 inject_parts 注入），共享代码仍只有一份源文件。
+- 改依赖 mod：直接改 dependencies/modified-dependencies/*.wh.cpp，再跑
+  python tools/make_patch.py --write；改完用 python tools/check_ast.py 验收。

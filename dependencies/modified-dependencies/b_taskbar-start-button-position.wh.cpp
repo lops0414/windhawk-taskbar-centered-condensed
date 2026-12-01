@@ -18,13 +18,17 @@ void Wh_ModAfterInitStartButtonPosition();
 bool InitializeDebounce();
 DispatcherTimer debounceTimer{nullptr};
 #include <windhawk_utils.h>
+
 #include <atomic>
 #include <functional>
 #include <string>
+
 #include <dwmapi.h>
 #include <roapi.h>
 #include <winstring.h>
+
 #undef GetCurrentTime
+
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.UI.Core.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
@@ -33,7 +37,9 @@ DispatcherTimer debounceTimer{nullptr};
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/base.h>
+
 using namespace winrt::Windows::UI::Xaml;
+
 struct {
     bool startMenuOnTheLeft;
 ;bool MoveFlyoutNotificationCenter=true;} g_settings_startbuttonposition;
@@ -41,9 +47,12 @@ enum class Target {
     Explorer,
     StartMenuExperienceHost,
 };
+
 Target g_target;
+
 std::atomic<bool> g_taskbarViewDllLoadedStartButtonPosition;
 thread_local bool g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride;
+
 HWND g_searchMenuWnd;
 int g_searchMenuOriginalX;
 HWND g_controlCenterWnd;
@@ -57,22 +66,32 @@ STDAPI GetDpiForMonitor(HMONITOR hmonitor,
                         UINT* dpiX,
                         UINT* dpiY);
 void* CTaskBand_ITaskListWndSite_vftable;
+
 void* CSecondaryTaskBand_ITaskListWndSite_vftable;
+
 using CTaskBand_GetTaskbarHost_t = void*(WINAPI*)(void* pThis, void** result);
 CTaskBand_GetTaskbarHost_t CTaskBand_GetTaskbarHost_Original;
+
 void* TaskbarHost_FrameHeight_Original;
+
 using CSecondaryTaskBand_GetTaskbarHost_t = void*(WINAPI*)(void* pThis,
                                                            void** result);
 CSecondaryTaskBand_GetTaskbarHost_t CSecondaryTaskBand_GetTaskbarHost_Original;
+
 using std__Ref_count_base__Decref_t = void(WINAPI*)(void* pThis);
 std__Ref_count_base__Decref_t std__Ref_count_base__Decref_Original;
+
 XamlRoot XamlRootFromTaskbarHostSharedPtr(void* taskbarHostSharedPtr[2]) {
     if (!taskbarHostSharedPtr[0] && !taskbarHostSharedPtr[1]) {
         return nullptr;
     }
+
     size_t taskbarElementIUnknownOffset = 0x48;
+
 #if defined(_M_X64)
     {
+        // 48:83EC 28 | sub rsp,28
+        // 48:83C1 48 | add rcx,48
         const BYTE* b = (const BYTE*)TaskbarHost_FrameHeight_Original;
         if (b[0] == 0x48 && b[1] == 0x83 && b[2] == 0xEC && b[4] == 0x48 &&
             b[5] == 0x83 && b[6] == 0xC1 && b[7] <= 0x7F) {
@@ -82,24 +101,32 @@ XamlRoot XamlRootFromTaskbarHostSharedPtr(void* taskbarHostSharedPtr[2]) {
         }
     }
 #elif defined(_M_ARM64)
+    // Just use the default offset which will hopefully work in most cases.
 #else
 #error "Unsupported architecture"
 #endif
+
     auto* taskbarElementIUnknown =
         *(IUnknown**)((BYTE*)taskbarHostSharedPtr[0] +
                       taskbarElementIUnknownOffset);
+
     FrameworkElement taskbarElement = nullptr;
     taskbarElementIUnknown->QueryInterface(winrt::guid_of<FrameworkElement>(),
                                            winrt::put_abi(taskbarElement));
+
     auto result = taskbarElement ? taskbarElement.XamlRoot() : nullptr;
+
     std__Ref_count_base__Decref_Original(taskbarHostSharedPtr[1]);
+
     return result;
 }
+
 XamlRoot GetTaskbarXamlRoot(HWND hTaskbarWnd) {
     HWND hTaskSwWnd = (HWND)GetProp(hTaskbarWnd, L"TaskbandHWND");
     if (!hTaskSwWnd) {
         return nullptr;
     }
+
     void* taskBand = (void*)GetWindowLongPtr(hTaskSwWnd, 0);
     void* taskBandForTaskListWndSite = taskBand;
     for (int i = 0; *(void**)taskBandForTaskListWndSite !=
@@ -108,19 +135,24 @@ XamlRoot GetTaskbarXamlRoot(HWND hTaskbarWnd) {
         if (i == 20) {
             return nullptr;
         }
+
         taskBandForTaskListWndSite = (void**)taskBandForTaskListWndSite + 1;
     }
+
     void* taskbarHostSharedPtr[2]{};
     CTaskBand_GetTaskbarHost_Original(taskBandForTaskListWndSite,
                                       taskbarHostSharedPtr);
+
     return XamlRootFromTaskbarHostSharedPtr(taskbarHostSharedPtr);
 }
+
 XamlRoot GetSecondaryTaskbarXamlRoot(HWND hSecondaryTaskbarWnd) {
     HWND hTaskSwWnd =
         (HWND)FindWindowEx(hSecondaryTaskbarWnd, nullptr, L"WorkerW", nullptr);
     if (!hTaskSwWnd) {
         return nullptr;
     }
+
     void* taskBand = (void*)GetWindowLongPtr(hTaskSwWnd, 0);
     void* taskBandForTaskListWndSite = taskBand;
     for (int i = 0; *(void**)taskBandForTaskListWndSite !=
@@ -129,31 +161,40 @@ XamlRoot GetSecondaryTaskbarXamlRoot(HWND hSecondaryTaskbarWnd) {
         if (i == 20) {
             return nullptr;
         }
+
         taskBandForTaskListWndSite = (void**)taskBandForTaskListWndSite + 1;
     }
+
     void* taskbarHostSharedPtr[2]{};
     CSecondaryTaskBand_GetTaskbarHost_Original(taskBandForTaskListWndSite,
                                                taskbarHostSharedPtr);
+
     return XamlRootFromTaskbarHostSharedPtr(taskbarHostSharedPtr);
 }
+
 using RunFromWindowThreadProc_t = void(WINAPI*)(void* parameter);
+
 bool RunFromWindowThread(HWND hWnd,
                          RunFromWindowThreadProc_t proc,
                          void* procParam) {
     static const UINT runFromWindowThreadRegisteredMsg =
         RegisterWindowMessage(L"Windhawk_RunFromWindowThread_" WH_MOD_ID);
+
     struct RUN_FROM_WINDOW_THREAD_PARAM {
         RunFromWindowThreadProc_t proc;
         void* procParam;
     };
+
     DWORD dwThreadId = GetWindowThreadProcessId(hWnd, nullptr);
     if (dwThreadId == 0) {
         return false;
     }
+
     if (dwThreadId == GetCurrentThreadId()) {
         proc(procParam);
         return true;
     }
+
     HHOOK hook = SetWindowsHookEx(
         WH_CALLWNDPROC,
         [](int nCode, WPARAM wParam, LPARAM lParam) -> LRESULT {
@@ -165,21 +206,27 @@ bool RunFromWindowThread(HWND hWnd,
                     param->proc(param->procParam);
                 }
             }
+
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
         },
         nullptr, dwThreadId);
     if (!hook) {
         return false;
     }
+
     RUN_FROM_WINDOW_THREAD_PARAM param;
     param.proc = proc;
     param.procParam = procParam;
     SendMessage(hWnd, runFromWindowThreadRegisteredMsg, 0, (LPARAM)&param);
+
     UnhookWindowsHookEx(hook);
+
     return true;
 }
+
 void ApplySettingsFromTaskbarThread() {
     Wh_Log(L"Applying settings");
+
     EnumThreadWindows(
         GetCurrentThreadId(),
         [](HWND hWnd, LPARAM lParam) -> BOOL {
@@ -187,6 +234,7 @@ void ApplySettingsFromTaskbarThread() {
             if (GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) == 0) {
                 return TRUE;
             }
+
             XamlRoot xamlRoot = nullptr;
             if (_wcsicmp(szClassName, L"Shell_TrayWnd") == 0) {
                 xamlRoot = GetTaskbarXamlRoot(hWnd);
@@ -195,6 +243,7 @@ void ApplySettingsFromTaskbarThread() {
             } else {
                 return TRUE;
             }
+
             if (!xamlRoot) {
   g_already_requested_debounce_initializing=false;
                 Wh_Log(L"Getting XamlRoot failed");
@@ -224,20 +273,25 @@ std::wstring monitorName = GetMonitorName(hWnd);
         },
         0);
 }
+
 void ApplySettingsStartButtonPosition(HWND hTaskbarWnd) {
     RunFromWindowThread(
-        hTaskbarWnd, [](void* pParam) {
-  ApplySettingsFromTaskbarThread(); }, 0);
+        hTaskbarWnd, [](void* pParam) { ApplySettingsFromTaskbarThread(); }, 0);
 }
+
 using IUIElement_Arrange_t =
     HRESULT(WINAPI*)(void* pThis, winrt::Windows::Foundation::Rect rect);
 IUIElement_Arrange_t IUIElement_Arrange_Original;
 HRESULT WINAPI IUIElement_Arrange_Hook_StartButtonPosition(void* pThis,
                                        winrt::Windows::Foundation::Rect rect) {
+    
+
     auto original = [=] { return IUIElement_Arrange_Original(pThis, rect); };
+
     if (!g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride || g_unloading) {
         return original();
     }
+
     FrameworkElement element = nullptr;
     ((IUnknown*)pThis)
         ->QueryInterface(winrt::guid_of<FrameworkElement>(),
@@ -245,15 +299,18 @@ HRESULT WINAPI IUIElement_Arrange_Hook_StartButtonPosition(void* pThis,
     if (!element) {
         return original();
     }
+
     auto className = winrt::get_class_name(element);
     if (className != L"Taskbar.ExperienceToggleButton") {
         return original();
     }
+
     auto automationId =
         Automation::AutomationProperties::GetAutomationId(element);
     if (automationId != L"StartButton") {
         return original();
     }
+
     auto taskbarFrameRepeater =
         Media::VisualTreeHelper::GetParent(element).as<FrameworkElement>();
     auto widgetElement =
@@ -262,19 +319,27 @@ HRESULT WINAPI IUIElement_Arrange_Hook_StartButtonPosition(void* pThis,
             if (childClassName != L"Taskbar.AugmentedEntryPointButton") {
                 return false;
             }
+
             if (child.Name() != L"AugmentedEntryPointButton") {
                 return false;
             }
+
             auto margin = child.Margin();
+
             auto offset = child.ActualOffset();
             if (offset.x != margin.Left || offset.y != 0) {
                 return false;
             }
+
             return true;
         });
+
     if (!widgetElement) {
-        element.Dispatcher().TryRunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High,[element]() {
+        element.Dispatcher().TryRunAsync(
+            winrt::Windows::UI::Core::CoreDispatcherPriority::High,
+            [element]() {
                 double width = element.ActualWidth();
+
                 double minX = std::numeric_limits<double>::infinity();
                 auto taskbarFrameRepeater =
                     Media::VisualTreeHelper::GetParent(element)
@@ -284,12 +349,15 @@ HRESULT WINAPI IUIElement_Arrange_Hook_StartButtonPosition(void* pThis,
                                       if (child == element) {
                                           return false;
                                       }
+
                                       auto offset = child.ActualOffset();
                                       if (offset.x >= 0 && offset.x < minX) {
                                           minX = offset.x;
                                       }
+
                                       return false;
                                   });
+
                 if (minX < width) {
                     Thickness margin = element.Margin();
                     element.Margin(margin);
@@ -299,10 +367,13 @@ HRESULT WINAPI IUIElement_Arrange_Hook_StartButtonPosition(void* pThis,
                 }
             });
     }
+
+    // Force the start button to have X = 0.
     winrt::Windows::Foundation::Rect newRect = rect;
     newRect.X = 0;
     return IUIElement_Arrange_Original(pThis, newRect);
 }
+
 using TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_t =
     HRESULT(WINAPI*)(void* pThis,
                      void* context,
@@ -315,9 +386,12 @@ HRESULT WINAPI TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook(
     void* context,
     winrt::Windows::Foundation::Size size,
     winrt::Windows::Foundation::Size* resultSize) {
+    
+
     [[maybe_unused]] static bool hooked = [] {
         Shapes::Rectangle rectangle;
         IUIElement element = rectangle;
+
         void** vtable = *(void***)winrt::get_abi(element);
         auto arrange = (IUIElement_Arrange_t)vtable[92];
         WindhawkUtils::SetFunctionHook(arrange, IUIElement_Arrange_Hook_StartButtonPosition,
@@ -325,70 +399,97 @@ HRESULT WINAPI TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook(
         Wh_ApplyHookOperations();
         return true;
     }();
+
     g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride = true;
+
     HRESULT ret = TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Original(
         pThis, context, size, resultSize);
+
     g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride = false;
+
     return ret;
 }
+
 using ExperienceToggleButton_UpdateButtonPadding_t = void(WINAPI*)(void* pThis);
 ExperienceToggleButton_UpdateButtonPadding_t
     ExperienceToggleButton_UpdateButtonPadding_Original_StartButtonPosition;
 void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook_StartButtonPosition(void* pThis) {
     ExperienceToggleButton_UpdateButtonPadding_Original(pThis);
+
     if (g_unloading) {
         return;
     }
+
     FrameworkElement toggleButtonElement = nullptr;
     ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
                                            winrt::put_abi(toggleButtonElement));
     if (!toggleButtonElement) {
         return;
     }
+
     auto panelElement =
         FindChildByName(toggleButtonElement, L"ExperienceToggleButtonRootPanel")
             .try_as<Controls::Grid>();
     if (!panelElement) {
         return;
     }
+
     auto className = winrt::get_class_name(toggleButtonElement);
     if (className == L"Taskbar.ExperienceToggleButton") {
         auto automationId = Automation::AutomationProperties::GetAutomationId(
             toggleButtonElement);
         if (automationId == L"StartButton") {
+            // Start button properties differ depending on whether Explorer is
+            // started with centered icons or left-aligned icons. This seems to
+            // be a bug in Explorer. Compare the start button in these two
+            // cases:
+            // 1. Left-align in settings, restart Explorer.
+            // 2. Center-align in settings, restart Explorer, left-align.
+            //
+            // You can see that in the second case, the start button lacks the
+            // padding on the left.
+            //
+            // This workaround adds this padding.
             if (panelElement.Width() == 45) {
                 panelElement.Width(55);
             }
+
             if (panelElement.Padding() == Thickness{2, 4, 2, 4}) {
                 panelElement.Padding(Thickness{12, 4, 2, 4});
             }
         }
     }
 }
+
 using AugmentedEntryPointButton_UpdateButtonPadding_t =
     void(WINAPI*)(void* pThis);
 void WINAPI AugmentedEntryPointButton_UpdateButtonPadding_Hook_StartButtonPosition(void* pThis) {
     AugmentedEntryPointButton_UpdateButtonPadding_Original(pThis);
+
     if (g_unloading) {
         return;
     }
+
     FrameworkElement button = nullptr;
     ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
                                            winrt::put_abi(button));
     if (!button) {
         return;
     }
+
     button.Dispatcher().TryRunAsync(
         winrt::Windows::UI::Core::CoreDispatcherPriority::High, [button]() {
             auto offset = button.ActualOffset();
             if (offset.x != 0 || offset.y != 0) {
                 return;
             }
+
             auto margin = button.Margin();
             margin.Left = 44;
             button.Margin(margin);
         });
 }
+
 using TrayUI__Hide_t = void(WINAPI*)(void* pThis);
 TrayUI__Hide_t TrayUI__Hide_Original;
 void WINAPI TrayUI__Hide_Hook(void* pThis) {
@@ -488,14 +589,17 @@ void WINAPI CTaskBand_RemoveIcon_WithArgs_Hook(void* pThis, ITaskItem* param1) {
   CTaskBand_RemoveIcon_WithArgs_Original(pThis, param1);
   ApplySettingsFromTaskbarThreadIfRequired();
 }
+
 using ITaskbarSettings_get_Alignment_t = HRESULT(WINAPI*)(void* pThis, int* alignment);
 ITaskbarSettings_get_Alignment_t ITaskbarSettings_get_Alignment_Original;
 HRESULT WINAPI ITaskbarSettings_get_Alignment_Hook(void* pThis, int* alignment) {
   HRESULT ret = ITaskbarSettings_get_Alignment_Original(pThis, alignment);
   Wh_Log(L"Method called: ITaskbarSettings_get_Alignment_Hook alignment: %d", *alignment);
+
   if (SUCCEEDED(ret)) {
     *alignment = 1;
   }
+
   return ret;
 }
 #include <windowsx.h>
@@ -511,6 +615,7 @@ HRESULT WINAPI CTaskListWnd_ComputeJumpViewPosition_Hook(void* pThis, void* task
   point->X = pt.x;
   return ret;
 }
+
 using TrayUI__OnDPIChanged_WithoutArgs_t = void(WINAPI*)(void* pThis);
 TrayUI__OnDPIChanged_WithoutArgs_t TrayUI__OnDPIChanged_WithoutArgs_Original;
 void WINAPI TrayUI__OnDPIChanged_WithoutArgs_Hook(void* pThis) {
@@ -524,8 +629,11 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         Wh_Log(L"Failed to load taskbar.dll");
         return false;
     }
+
     WindhawkUtils::SYMBOL_HOOK taskbarDllHooks[] = {{{LR"(public: virtual void __cdecl CTaskBand::RemoveIcon(struct ITaskItem *))"}, &CTaskBand_RemoveIcon_WithArgs_Original, CTaskBand_RemoveIcon_WithArgs_Hook},
+
     {{LR"(protected: void __cdecl CTaskBand::_UpdateItemIcon(struct ITaskGroup *,struct ITaskItem *))"}, &CTaskBand__UpdateItemIcon_WithArgs_Original, CTaskBand__UpdateItemIcon_WithArgs_Hook},
+
     {
         {LR"(protected: static __int64 __cdecl CImpWndProc::s_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
         &CImpWndProc__WndProc_Original,
@@ -546,32 +654,38 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         &CTaskBand__WndProc_Original,
         CTaskBand__WndProc_Hook,
     },
+
     {
         {LR"(protected: virtual __int64 __cdecl CTaskListWnd::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
         &CTaskListWnd__WndProc_Original,
         CTaskListWnd__WndProc_Hook,
     },
+
     /////////////////////////////////////
     {
         {LR"(protected: long __cdecl CTaskBand::_InsertItem(struct HWND__ *,struct ITaskItem * *,struct HWND__ *,struct HWND__ *))"},
         &CTaskBand__InsertItem_Original,
         CTaskBand__InsertItem_Hook,
     },
+
     {
         {LR"(protected: void __cdecl CTaskBand::_UpdateAllIcons(void))"},
         &CTaskBand__UpdateAllIcons_Original,
         CTaskBand__UpdateAllIcons_Hook,
     },
+
     {
         {LR"(public: virtual void __cdecl CTaskBand::TaskOrderChanged(struct ITaskGroup *,int))"},
         &CTaskBand__TaskOrderChanged_Original,
         CTaskBand__TaskOrderChanged_Hook,
     },
+
     {
         {LR"(protected: void __cdecl CTaskBand::_ProcessWindowDestroyed(struct HWND__ *))"},
         &CTaskBand__ProcessWindowDestroyed_Original,
         CTaskBand__ProcessWindowDestroyed_Hook,
     },
+
     {
         {LR"(public: void __cdecl TrayUI::_Hide(void))"},
         &TrayUI__Hide_Original,
@@ -582,6 +696,7 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         &CSecondaryTray__AutoHide_Original,
         CSecondaryTray__AutoHide_Hook,
     },
+
     {
         {LR"(public: virtual __int64 __cdecl TrayUI::WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64,bool *))"},
         &TrayUI_WndProc_Original,
@@ -603,6 +718,7 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         CTaskListWnd_ComputeJumpViewPosition_Hook,
     },
     {{LR"(public: void __cdecl TrayUI::_OnDPIChanged(void))"}, &TrayUI__OnDPIChanged_WithoutArgs_Original, TrayUI__OnDPIChanged_WithoutArgs_Hook},
+
         {
             {LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"},
             &CTaskBand_ITaskListWndSite_vftable,
@@ -628,22 +744,28 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
             &std__Ref_count_base__Decref_Original,
         },
     };
+
     return HookSymbols(module, taskbarDllHooks, ARRAYSIZE(taskbarDllHooks));
 }
+
 using TaskbarTelemetry_StartItemEntranceAnimation_t = void(WINAPI*)(const bool&);
 static TaskbarTelemetry_StartItemEntranceAnimation_t orig_StartItemEntranceAnimation = nullptr;
+
 using TaskbarTelemetry_StartItemPlateEntranceAnimation_t = void(WINAPI*)(const bool&);
 static TaskbarTelemetry_StartItemPlateEntranceAnimation_t orig_StartItemPlateEntranceAnimation = nullptr;
+
 void WINAPI Hook_StartItemEntranceAnimation_call(const bool& b) {
   Wh_Log(L"[Hook] TaskbarTelemetry::StartItemEntranceAnimation(%d)", b);
   orig_StartItemEntranceAnimation(b);
   ApplySettingsDebounced(50);
 }
+
 void WINAPI Hook_StartItemPlateEntranceAnimation_call(const bool& b) {
   Wh_Log(L"[Hook] TaskbarTelemetry::StartItemPlateEntranceAnimation(%d)", b);
   orig_StartItemPlateEntranceAnimation(b);
   ApplySettingsDebounced(50);
 }
+
 using TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_t = void(WINAPI*)(void* pThis);
 TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_t TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original;
 static void WINAPI TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Hook(void* pThis) {
@@ -652,6 +774,7 @@ static void WINAPI TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_
   ApplySettingsDebounced(300);
   return;
 }
+
 using TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_t = void(WINAPI*)(void* pThis);
 TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_t TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original;
 static void WINAPI TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook(void* pThis) {
@@ -661,10 +784,16 @@ static void WINAPI TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook
   return;
 }
 bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {
+    // Taskbar.View.dll
     WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {{{LR"(public: static void __cdecl TaskbarTelemetry::StartItemEntranceAnimation<bool const &>(bool const &))"}, &orig_StartItemEntranceAnimation, Hook_StartItemEntranceAnimation_call},
+
     {{LR"(public: static void __cdecl TaskbarTelemetry::StartItemPlateEntranceAnimation<bool const &>(bool const &))"}, &orig_StartItemPlateEntranceAnimation, Hook_StartItemPlateEntranceAnimation_call},
+
     {{LR"(public: static void __cdecl TaskbarTelemetry::StartHideAnimationCompleted(void))"}, &TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original, TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook},
+
     {{LR"(public: static void __cdecl TaskbarTelemetry::StartEntranceAnimationCompleted(void))"}, &TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original, TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Hook},
+
+
         {
             {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayout,struct winrt::Microsoft::UI::Xaml::Controls::IVirtualizingLayoutOverrides>::ArrangeOverride(void *,struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
             &TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Original,
@@ -681,17 +810,20 @@ bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {
             AugmentedEntryPointButton_UpdateButtonPadding_Hook_StartButtonPosition,
         },
     };
+
     return HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks));
 }
 void HandleLoadedModuleIfTaskbarView(HMODULE module, LPCWSTR lpLibFileName) {
     if (!g_taskbarViewDllLoadedStartButtonPosition && GetTaskbarViewModuleHandle() == module &&
         !g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) {
         Wh_Log(L"Loaded %s", lpLibFileName);
+
         if (HookTaskbarViewDllSymbols(module)) {
             Wh_ApplyHookOperations();
         }
     }
 }
+
 using LoadLibraryExW_t = decltype(&LoadLibraryExW);
 HMODULE WINAPI LoadLibraryExW_Hook_StartButtonPosition(LPCWSTR lpLibFileName,
                                    HANDLE hFile,
@@ -700,25 +832,32 @@ HMODULE WINAPI LoadLibraryExW_Hook_StartButtonPosition(LPCWSTR lpLibFileName,
     if (module) {
         HandleLoadedModuleIfTaskbarView(module, lpLibFileName);
     }
+
     return module;
 }
+
 std::wstring GetProcessFileName(DWORD dwProcessId) {
     HANDLE hProcess =
         OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, dwProcessId);
     if (!hProcess) {
         return std::wstring{};
     }
+
     WCHAR processPath[MAX_PATH];
+
     DWORD dwSize = ARRAYSIZE(processPath);
     if (!QueryFullProcessImageName(hProcess, 0, processPath, &dwSize)) {
         CloseHandle(hProcess);
         return std::wstring{};
     }
+
     CloseHandle(hProcess);
+
     PCWSTR processFileNameUpper = wcsrchr(processPath, L'\\');
     if (!processFileNameUpper) {
         return std::wstring{};
     }
+
     processFileNameUpper++;
     return processFileNameUpper;
 }
@@ -738,14 +877,18 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         return DwmSetWindowAttribute_Original(hwnd, dwAttribute, pvAttribute,
                                               cbAttribute);
     };
+
     if (dwAttribute != DWMWA_CLOAK || cbAttribute != sizeof(BOOL)) {
         return original();
     }
+
     BOOL cloak = *(BOOL*)pvAttribute;
     if (cloak) {
         return original();
     }
+
     Wh_Log(L"> %08X", (DWORD)(DWORD_PTR)hwnd);
+
     DWORD processId = 0;
     if (!hwnd || !GetWindowThreadProcessId(hwnd, &processId)) {
         return original();
@@ -758,6 +901,7 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         SearchHost,ShellExperienceHost,
     };
     DwmTarget target;
+
     if (_wcsicmp(processFileName.c_str(), L"SearchHost.exe") == 0) {
         target = DwmTarget::SearchHost;
     } else if (_wcsicmp(processFileName.c_str(), L"ShellExperienceHost.exe") == 0) { 
@@ -765,10 +909,13 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
     } else {
         return original();
     }
+
     HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+
     UINT monitorDpiX = 96;
     UINT monitorDpiY = 96;
     GetDpiForMonitor(monitor, MDT_DEFAULT, &monitorDpiX, &monitorDpiY);
+
     MONITORINFO monitorInfo{
         .cbSize = sizeof(MONITORINFO),
     };
@@ -780,6 +927,7 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
     if (!GetWindowRect(hwnd, &targetRect)) {
         return original();
     }
+
     int x = targetRect.left;
     int y = targetRect.top;
     int cx = targetRect.right - targetRect.left;
@@ -788,11 +936,15 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
       IsNotificationCenterWindowCandidate(hwnd, processFileName,
                         windowClassName, x, cx);
     if (target == DwmTarget::SearchHost) {
+        // Only change x.
         int xNew;
+
         if (g_settings_startbuttonposition.startMenuOnTheLeft) {
+            // Not centered or already changed.
             if (x == monitorInfo.rcWork.left) {
                 return original();
             }
+
             xNew = monitorInfo.rcWork.left;
             g_searchMenuWnd = hwnd;
             g_searchMenuOriginalX = x;
@@ -800,13 +952,16 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
             if (!g_searchMenuOriginalX) {
                 return original();
             }
+
             xNew = g_searchMenuOriginalX;
             g_searchMenuWnd = nullptr;
             g_searchMenuOriginalX = 0;
         }
+
         if (xNew == x) {
             return original();
         }
+
         x = xNew;
     }
     else if (target == DwmTarget::ShellExperienceHost) {
@@ -840,9 +995,12 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         return original();
     }
     SetWindowPos(hwnd, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
+
     return original();
 }
+
 namespace StartMenuUI {
+
 bool g_applyStylePending;
 bool g_inApplyStyle;
 std::optional<double> g_previousCanvasLeft;
@@ -852,34 +1010,43 @@ int64_t g_canvasLeftPropertyChangedToken;
 std::optional<HorizontalAlignment> g_previousHorizontalAlignment;
 winrt::event_token g_layoutUpdatedToken;
 winrt::event_token g_visibilityChangedToken;
+
 HWND GetCoreWnd() {
     struct ENUM_WINDOWS_PARAM {
         HWND* hWnd;
     };
+
     HWND hWnd = nullptr;
     ENUM_WINDOWS_PARAM param = {&hWnd};
     EnumWindows(
         [](HWND hWnd, LPARAM lParam) -> BOOL {
             ENUM_WINDOWS_PARAM& param = *(ENUM_WINDOWS_PARAM*)lParam;
+
             DWORD dwProcessId = 0;
             if (!GetWindowThreadProcessId(hWnd, &dwProcessId) ||
                 dwProcessId != GetCurrentProcessId()) {
                 return TRUE;
             }
+
             WCHAR szClassName[32];
             if (GetClassName(hWnd, szClassName, ARRAYSIZE(szClassName)) == 0) {
                 return TRUE;
             }
+
             if (_wcsicmp(szClassName, L"Windows.UI.Core.CoreWindow") == 0) {
                 *param.hWnd = hWnd;
                 return FALSE;
             }
+
             return TRUE;
         },
         (LPARAM)&param);
+
     return hWnd;
 }
+
 void ApplyStyle();
+
 void ApplyStyleClassicStartMenu(FrameworkElement content, HMONITOR monitor) {
     FrameworkElement startSizingFrame =
         FindChildByClassName(content, L"StartDocked.StartSizingFrame");
@@ -887,6 +1054,7 @@ void ApplyStyleClassicStartMenu(FrameworkElement content, HMONITOR monitor) {
         Wh_Log(L"Failed to find StartDocked.StartSizingFrame");
         return;
     }
+
     if (g_unloading) {
         if (g_previousCanvasLeft.has_value()) {
             Wh_Log(L"Restoring Canvas.Left to %f",
@@ -897,17 +1065,29 @@ void ApplyStyleClassicStartMenu(FrameworkElement content, HMONITOR monitor) {
     } else {
         if (!g_previousCanvasLeft.has_value()) {
             double canvasLeft = Controls::Canvas::GetLeft(startSizingFrame);
+            // The value might be zero when not yet initialized.
             if (canvasLeft) {
                 g_previousCanvasLeft = canvasLeft;
             }
         }
+
         constexpr int kStartMenuMargin = 12;
+
         double newLeft = kStartMenuMargin;
+
         Wh_Log(L"Setting Canvas.Left to %f", newLeft);
         Controls::Canvas::SetLeft(startSizingFrame, newLeft);
+
+        // Subscribe to Canvas.Top and Canvas.Left property changes to apply
+        // custom styles right when that happens. Without it, the start menu may
+        // end up truncated. A simple reproduction is to open the start menu on
+        // different monitors, each with a different resolution/DPI/taskbar
+        // side.
         if (!g_startSizingFrameWeakRef.get()) {
             auto startSizingFrameDo = startSizingFrame.as<DependencyObject>();
+
             g_startSizingFrameWeakRef = startSizingFrameDo;
+
             g_canvasTopPropertyChangedToken =
                 startSizingFrameDo.RegisterPropertyChangedCallback(
                     Controls::Canvas::TopProperty(),
@@ -919,6 +1099,7 @@ void ApplyStyleClassicStartMenu(FrameworkElement content, HMONITOR monitor) {
                             ApplyStyle();
                         }
                     });
+
             g_canvasLeftPropertyChangedToken =
                 startSizingFrameDo.RegisterPropertyChangedCallback(
                     Controls::Canvas::LeftProperty(),
@@ -933,12 +1114,14 @@ void ApplyStyleClassicStartMenu(FrameworkElement content, HMONITOR monitor) {
         }
     }
 }
+
 void ApplyStyleRedesignedStartMenu(FrameworkElement content) {
     FrameworkElement frameRoot = FindChildByName(content, L"FrameRoot");
     if (!frameRoot) {
         Wh_Log(L"Failed to find Start menu frame root");
         return;
     }
+
     if (g_unloading) {
         frameRoot.HorizontalAlignment(g_previousHorizontalAlignment.value_or(
             HorizontalAlignment::Center));
@@ -946,18 +1129,25 @@ void ApplyStyleRedesignedStartMenu(FrameworkElement content) {
         if (!g_previousHorizontalAlignment) {
             g_previousHorizontalAlignment = frameRoot.HorizontalAlignment();
         }
+
         frameRoot.HorizontalAlignment(HorizontalAlignment::Left);
     }
 }
+
 void ApplyStyle() {
     g_inApplyStyle = true;
+
     HWND coreWnd = GetCoreWnd();
     HMONITOR monitor = MonitorFromWindow(coreWnd, MONITOR_DEFAULTTONEAREST);
+
     Wh_Log(L"Applying Start menu style for monitor %p", monitor);
+
     auto window = Window::Current();
     FrameworkElement content = window.Content().as<FrameworkElement>();
+
     winrt::hstring contentClassName = winrt::get_class_name(content);
     Wh_Log(L"Start menu content class name: %s", contentClassName.c_str());
+
     if (contentClassName == L"Windows.UI.Xaml.Controls.Canvas") {
         ApplyStyleClassicStartMenu(content, monitor);
     } else if (contentClassName == L"StartMenu.StartBlendedFlexFrame") {
@@ -965,16 +1155,20 @@ void ApplyStyle() {
     } else {
         Wh_Log(L"Error: Unsupported Start menu content class name");
     }
+
     g_inApplyStyle = false;
 }
+
 void Init() {
     if (g_layoutUpdatedToken) {
         return;
     }
+
     auto window = Window::Current();
     if (!window) {
         return;
     }
+
     if (!g_visibilityChangedToken) {
         g_visibilityChangedToken = window.VisibilityChanged(
             [](winrt::Windows::Foundation::IInspectable const& sender,
@@ -986,10 +1180,12 @@ void Init() {
                 }
             });
     }
+
     auto contentUI = window.Content();
     if (!contentUI) {
         return;
     }
+
     auto content = contentUI.as<FrameworkElement>();
     g_layoutUpdatedToken = content.LayoutUpdated(
         [](winrt::Windows::Foundation::IInspectable const&,
@@ -999,27 +1195,34 @@ void Init() {
                 ApplyStyle();
             }
         });
+
     ApplyStyle();
 }
+
 void Uninit() {
     if (!g_layoutUpdatedToken) {
         return;
     }
+
     auto window = Window::Current();
     if (!window) {
         return;
     }
+
     if (g_visibilityChangedToken) {
         window.VisibilityChanged(g_visibilityChangedToken);
         g_visibilityChangedToken = {};
     }
+
     auto contentUI = window.Content();
     if (!contentUI) {
         return;
     }
+
     auto content = contentUI.as<FrameworkElement>();
     content.LayoutUpdated(g_layoutUpdatedToken);
     g_layoutUpdatedToken = {};
+
     auto startSizingFrameDo = g_startSizingFrameWeakRef.get();
     if (startSizingFrameDo) {
         if (g_canvasTopPropertyChangedToken) {
@@ -1028,6 +1231,7 @@ void Uninit() {
                 g_canvasTopPropertyChangedToken);
             g_canvasTopPropertyChangedToken = 0;
         }
+
         if (g_canvasLeftPropertyChangedToken) {
             startSizingFrameDo.UnregisterPropertyChangedCallback(
                 Controls::Canvas::LeftProperty(),
@@ -1035,23 +1239,30 @@ void Uninit() {
             g_canvasLeftPropertyChangedToken = 0;
         }
     }
+
     g_startSizingFrameWeakRef = nullptr;
+
     ApplyStyle();
 }
+
 void SettingsChanged() {
     ApplyStyle();
 }
+
 using RoGetActivationFactory_t = decltype(&RoGetActivationFactory);
 RoGetActivationFactory_t RoGetActivationFactory_Original;
 HRESULT WINAPI RoGetActivationFactory_Hook(HSTRING activatableClassId,
                                            REFIID iid,
                                            void** factory) {
     thread_local static bool isInHook;
+
     if (isInHook) {
         return RoGetActivationFactory_Original(activatableClassId, iid,
                                                factory);
     }
+
     isInHook = true;
+
     if (wcscmp(WindowsGetStringRawBuffer(activatableClassId, nullptr),
                L"Windows.UI.Xaml.Hosting.XamlIsland") == 0) {
         try {
@@ -1061,12 +1272,17 @@ HRESULT WINAPI RoGetActivationFactory_Hook(HSTRING activatableClassId,
             Wh_Log(L"Error %08X", hr);
         }
     }
+
     HRESULT ret =
         RoGetActivationFactory_Original(activatableClassId, iid, factory);
+
     isInHook = false;
+
     return ret;
 }
+
 }  // namespace StartMenuUI
+
 void RestoreMenuPositions() {
     if (g_searchMenuWnd && g_searchMenuOriginalX) {
         RECT rect;
@@ -1075,23 +1291,31 @@ void RestoreMenuPositions() {
             int y = rect.top;
             int cx = rect.right - rect.left;
             int cy = rect.bottom - rect.top;
+
             if (g_searchMenuOriginalX != x) {
                 x = g_searchMenuOriginalX;
                 SetWindowPos(g_searchMenuWnd, nullptr, x, y, cx, cy,
                              SWP_NOZORDER | SWP_NOACTIVATE);
             }
         }
+
         g_searchMenuWnd = nullptr;
         g_searchMenuOriginalX = 0;
     }
 }
+
 void LoadSettingsStartButtonPosition() {
     g_settings_startbuttonposition.startMenuOnTheLeft = Wh_GetIntSetting(L"MoveFlyoutStartMenu");
 g_settings_startbuttonposition.MoveFlyoutNotificationCenter = Wh_GetIntSetting(L"MoveFlyoutNotificationCenter");
 }
+
 BOOL Wh_ModInitStartButtonPosition() {
+    
+
     LoadSettingsStartButtonPosition();
+
     g_target = Target::Explorer;
+
     WCHAR moduleFilePath[MAX_PATH];
     switch (
         GetModuleFileName(nullptr, moduleFilePath, ARRAYSIZE(moduleFilePath))) {
@@ -1099,6 +1323,7 @@ BOOL Wh_ModInitStartButtonPosition() {
         case ARRAYSIZE(moduleFilePath):
             Wh_Log(L"GetModuleFileName failed");
             break;
+
         default:
             if (PCWSTR moduleFileName = wcsrchr(moduleFilePath, L'\\')) {
                 moduleFileName++;
@@ -1111,10 +1336,12 @@ BOOL Wh_ModInitStartButtonPosition() {
             }
             break;
     }
+
     if (g_target == Target::StartMenuExperienceHost) {
         if (!g_settings_startbuttonposition.startMenuOnTheLeft) {
             return FALSE;
         }
+
         HMODULE winrtModule =
             GetModuleHandle(L"api-ms-win-core-winrt-l1-1-0.dll");
         auto pRoGetActivationFactory =
@@ -1123,11 +1350,14 @@ BOOL Wh_ModInitStartButtonPosition() {
         WindhawkUtils::SetFunctionHook(
             pRoGetActivationFactory, StartMenuUI::RoGetActivationFactory_Hook,
             &StartMenuUI::RoGetActivationFactory_Original);
+
         return TRUE;
     }
+
     if (!HookTaskbarDllSymbolsStartButtonPosition()) {
         return FALSE;
     }
+
     if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
         g_taskbarViewDllLoadedStartButtonPosition = true;
         if (!HookTaskbarViewDllSymbols(taskbarViewModule)) {
@@ -1135,6 +1365,7 @@ BOOL Wh_ModInitStartButtonPosition() {
         }
     } else {
         Wh_Log(L"Taskbar view module not loaded yet");
+
         HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
         auto pKernelBaseLoadLibraryExW =
             (decltype(&LoadLibraryExW))GetProcAddress(kernelBaseModule,
@@ -1143,6 +1374,7 @@ BOOL Wh_ModInitStartButtonPosition() {
                                        LoadLibraryExW_Hook_StartButtonPosition,
                                        &LoadLibraryExW_Original);
     }
+
     HMODULE dwmapiModule =
         LoadLibraryEx(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (dwmapiModule) {
@@ -1155,20 +1387,26 @@ BOOL Wh_ModInitStartButtonPosition() {
                                            &DwmSetWindowAttribute_Original);
         }
     }
+
     return TRUE;
 }
+
 void Wh_ModAfterInitStartButtonPosition() {
+    
+
     if (g_target == Target::Explorer) {
         if (!g_taskbarViewDllLoadedStartButtonPosition) {
             if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
                 if (!g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) {
                     Wh_Log(L"Got Taskbar.View.dll");
+
                     if (HookTaskbarViewDllSymbols(taskbarViewModule)) {
                         Wh_ApplyHookOperations();
                     }
                 }
             }
         }
+
         HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
         if (hTaskbarWnd) {
             ApplySettingsStartButtonPosition(hTaskbarWnd);
@@ -1178,13 +1416,16 @@ void Wh_ModAfterInitStartButtonPosition() {
         if (hCoreWnd) {
             Wh_Log(L"Initializing - Found core window");
             RunFromWindowThread(
-                hCoreWnd, [](PVOID) {
-  StartMenuUI::Init(); }, nullptr);
+                hCoreWnd, [](PVOID) { StartMenuUI::Init(); }, nullptr);
         }
     }
 }
+
 void Wh_ModBeforeUninitStartButtonPosition() {
+    
+
     g_unloading = true;
+
     if (g_target == Target::Explorer) {
         HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
         if (hTaskbarWnd) {
@@ -1195,12 +1436,14 @@ void Wh_ModBeforeUninitStartButtonPosition() {
         if (hCoreWnd) {
             Wh_Log(L"Uninitializing - Found core window");
             RunFromWindowThread(
-                hCoreWnd, [](PVOID) {
-  StartMenuUI::Uninit(); }, nullptr);
+                hCoreWnd, [](PVOID) { StartMenuUI::Uninit(); }, nullptr);
         }
     }
 }
+
 void Wh_ModUninitStartButtonPosition() {
+    
+
     if (g_target == Target::Explorer) {
         RestoreMenuPositions();
     }
@@ -1209,19 +1452,22 @@ BOOL Wh_ModSettingsChangedStartButtonPosition() {
     if (g_target == Target::Explorer) {
         RestoreMenuPositions();
     }
+
     LoadSettingsStartButtonPosition();
+
     if (g_target == Target::StartMenuExperienceHost) {
         if (!g_settings_startbuttonposition.startMenuOnTheLeft) {
             return FALSE;
         }
+
         HWND hCoreWnd = StartMenuUI::GetCoreWnd();
         if (hCoreWnd) {
             Wh_Log(L"Applying settings - Found core window");
             RunFromWindowThread(
-                hCoreWnd, [](PVOID) {
-  StartMenuUI::SettingsChanged(); },
+                hCoreWnd, [](PVOID) { StartMenuUI::SettingsChanged(); },
                 nullptr);
         }
     }
+
     return TRUE;
 }

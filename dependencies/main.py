@@ -10,6 +10,12 @@ from art import *
 mod_parts_dir = "mod-parts"
 hooks_dir = os.path.join(mod_parts_dir, "hooks")
 
+# Absolute paths, so injection works no matter which directory the generator is
+# started from.
+MOD_PARTS_DIR = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "mod-parts"))
+HOOKS_DIR = os.path.join(MOD_PARTS_DIR, "hooks")
+
 
 def read_file(path):
     with open(path, 'r', encoding='utf-8') as f:
@@ -105,13 +111,35 @@ class URLProcessor(ABC):
                          flags=re.DOTALL)
         return content
 
-    def process(self):
+    def inject_parts(self, content):
+        """Insert the mod-parts this mod has to own in the assembly.
+
+        These blocks are shared source files, not upstream edits, so they are
+        injected here instead of being carried by the patch: that keeps the patch
+        limited to the real changes.
+        """
+        return content
+
+    def render_before_patch(self):
+        """File content right before the patch is applied.
+
+        tools/make_patch.py uses this exact function, so a generated patch is
+        always expressed against the bytes the generator actually writes.
+        """
         content = self.download().strip()
         content = self.apply_generic_renames(content)
-        # Every hand edit for this mod now lives in a patch file: it carries the
-        # reference line layout and the injected mod-parts, so no regex
-        # formatting happens here any more.
-        content = generate_slash_block(self.name) + content
+        content = self.inject_parts(content)
+        # Same substitutions the assembler applies, done here as well so the
+        # patch never has to repeat a rename that assemble-mod.py already does.
+        content = content.replace("LoadLibrary(L", "GetModuleHandle(L")
+        content = content.replace("WindhawkUtils::Wh_SetFunctionHookT",
+                                  "WindhawkUtils::SetFunctionHook")
+        return generate_slash_block(self.name) + content
+
+    def process(self):
+        # What is left after this is carried by the patch, which only contains
+        # edits that change the generated code - never formatting.
+        content = self.render_before_patch()
         filename = self.url.split("/")[-1] or "output.mod"
         self.save(content, filename)
         self.apply_patch()
@@ -142,6 +170,19 @@ class TaskbarIconSizeMod(URLProcessor):
         super().__init__(url, "TBIconSize", "a")
         self.patch_file = os.path.join("dependencies", "patches", "a_taskbar-icon-size.wh.cpp.patch")
 
+    def inject_parts(self, content):
+        block = "\n".join(
+            read_file(os.path.join(MOD_PARTS_DIR, name))
+            for name in ("taskbar-states.cpp", "g_settings.cpp", "top-level-variables.cpp")
+        )
+        injected = "\n" + block + "\nSTDAPI GetDpiForMonitor"
+        new_content, count = re.subn(r'STDAPI GetDpiForMonitor',
+                                     lambda _match: injected, content, count=1)
+        if count != 1:
+            raise RuntimeError(
+                "could not inject taskbar-states/g_settings/top-level-variables")
+        return new_content
+
 ######################################################################
 
 
@@ -153,6 +194,34 @@ class StartButtonPosition(URLProcessor):
         self.patch_file = os.path.join(
             "dependencies", "patches",
             "b_taskbar-start-button-position.wh.cpp.patch")
+
+    def inject_parts(self, content):
+        injected = [
+            (r"WindhawkUtils::SYMBOL_HOOK taskbarDllHooks\[\] = \{",
+             lambda match: match.group(0) + read_file(
+                 os.path.join(HOOKS_DIR, "taskbar.dll_sigs.cpp")),
+             "taskbar.dll_sigs.cpp"),
+            (r"WindhawkUtils::SYMBOL_HOOK symbolHooks\[\] = \{",
+             lambda match: match.group(0) + read_file(
+                 os.path.join(HOOKS_DIR, "Taskbar.View.dll_sigs.cpp")),
+             "Taskbar.View.dll_sigs.cpp"),
+            (r"bool HookTaskbarDllSymbolsStartButtonPosition\(\) \{",
+             lambda _match: read_file(
+                 os.path.join(HOOKS_DIR, "taskbar.dll_methods.cpp"))
+             + "bool HookTaskbarDllSymbolsStartButtonPosition() {",
+             "taskbar.dll_methods.cpp"),
+            (r"bool HookTaskbarViewDllSymbols\(HMODULE module\) \{",
+             lambda _match: read_file(
+                 os.path.join(HOOKS_DIR, "Taskbar.View.dll_methods.cpp"))
+             + "bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {",
+             "Taskbar.View.dll_methods.cpp"),
+        ]
+        for pattern, replacement, name in injected:
+            content, count = re.subn(pattern, replacement, content, count=1,
+                                     flags=re.MULTILINE | re.DOTALL)
+            if count != 1:
+                raise RuntimeError(f"could not inject {name}")
+        return content
 
 ######################################################################
 
