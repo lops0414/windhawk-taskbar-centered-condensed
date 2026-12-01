@@ -24,6 +24,12 @@ assembled-mod-used.cpp 编译结果等效（不要求逐字节相同）。用 cl
 两边 token 数 30728、完全一致，因此可直接无缝替换。文本行数不同（5957 vs 5890）
 只是因为未改动区域保留了上游的换行、缩进和注释。
 
+验收记录：
+- 2026-12-02：assembled-mod.cpp（sha256 50FB8DE5…B0D5，5957 行，@version 1.4.251）
+  在 Windhawk 中「编译Mod」无报错、成功加载运行；编辑器显示 Ln 5957 与生成版一致，
+  确认验证的是新产物而非旧的 assembled-mod-used.cpp（5890 行）。
+- 回滚方式：把 assembled-mod-used.cpp 全文粘回 Windhawk 重新编译即可。
+
 工具（tools/）：
 - check_ast.py [generated] [reference]：主验收。先尝试 clang 真 AST dump，本仓库缺
   Windhawk/C++/WinRT 头时自动降级为 clang -cc1 -dump-raw-tokens 的 token 流比对；
