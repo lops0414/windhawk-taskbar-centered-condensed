@@ -59,3 +59,15 @@ patch 规模（只装真实代码改动）：
   生成（由 inject_parts 注入），共享代码仍只有一份源文件。
 - 改依赖 mod：直接改 dependencies/modified-dependencies/*.wh.cpp，再跑
   python tools/make_patch.py --write；改完用 python tools/check_ast.py 验收。
+
+功能改动记录（在共享 part 里，不走 .patch）：
+- 2026-12-02：任务栏相关模块改为并行预加载。mod-parts/win-dock-mod.cpp 在
+  Wh_ModInit 开头调用 PreloadModulesInParallel()（仅 explorer 模式），用 std::thread
+  同时 LoadLibraryExW user32.dll / taskbar.dll(LOAD_LIBRARY_SEARCH_SYSTEM32) /
+  dwmapi.dll，使后续各 mod init 里的 LoadLibraryEx 变成引用计数 +1，不再串行走加载器。
+  线程创建失败时回退为同行内联加载；日志输出 "Preloaded x/3 modules in N ms"。
+- 该改动落在 mod-parts（纯拼接段），两个依赖 mod 未变，因此 dependencies/patches/*
+  不变；生成产物 6014 行、token 31015，相对上一版只有两处插入（helper + 调用），
+  其余 token 流不动（+287 tokens）。
+- 2026-12-02 的 Windhawk 编译/运行验证对应的是上一版（50FB8DE5…B0D5）；并行预加载这版
+  还需要重新粘进 Windhawk 编译验证。

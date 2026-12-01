@@ -1508,8 +1508,65 @@ bool HookFlyoutDwmApi() {
   Wh_Log(L"Successfully hooked DwmSetWindowAttribute");
   return true;
 }
+HMODULE g_preloadedModules[3];
+// The per-mod init paths below load these modules one after another. Loading
+// them concurrently first turns those later LoadLibraryEx calls into cheap
+// reference-count bumps instead of a second trip through the loader, which is
+// the slowest part of mod init for modules that are not resident yet.
+void PreloadModulesInParallel() {
+  struct Preload {
+    PCWSTR name;
+    DWORD flags;
+  };
+  static const Preload kModules[ARRAYSIZE(g_preloadedModules)] = {
+      {L"user32.dll", 0},
+      {L"taskbar.dll", LOAD_LIBRARY_SEARCH_SYSTEM32},
+      {L"dwmapi.dll", LOAD_LIBRARY_SEARCH_SYSTEM32},
+  };
+
+  const int64_t start = NowMs();
+  std::vector<std::thread> workers;
+  workers.reserve(ARRAYSIZE(kModules));
+  for (size_t i = 0; i < ARRAYSIZE(kModules); i++) {
+    try {
+      workers.emplace_back([i]() {
+        HMODULE module =
+            LoadLibraryExW(kModules[i].name, nullptr, kModules[i].flags);
+        g_preloadedModules[i] = module;
+        if (!module) {
+          Wh_Log(L"Failed to preload %s", kModules[i].name);
+        }
+      });
+    } catch (...) {
+      // Thread creation failed: load inline so the module is still there.
+      g_preloadedModules[i] =
+          LoadLibraryExW(kModules[i].name, nullptr, kModules[i].flags);
+    }
+  }
+  for (auto& worker : workers) {
+    if (worker.joinable()) {
+      worker.join();
+    }
+  }
+
+  int preloaded = 0;
+  for (HMODULE module : g_preloadedModules) {
+    if (module) {
+      preloaded++;
+    }
+  }
+  Wh_Log(L"Preloaded %d/%d modules in %d ms", preloaded,
+         static_cast<int>(ARRAYSIZE(kModules)),
+         static_cast<int>(NowMs() - start));
+}
 BOOL Wh_ModInit() {
   Wh_Log(L"======================================================");
+  // Only explorer.exe loads all three modules below; the partial mode used for
+  // ShellExperienceHost.exe needs dwmapi.dll only, so parallelising there would
+  // just pull taskbar.dll into an unrelated process.
+  if (IsExplorer()) {
+    PreloadModulesInParallel();
+  }
   HMODULE moduleUser32 = LoadLibraryW(L"user32.dll");
   if (moduleUser32) {
     auto pSetWindowPos = (SetWindowPos_t)GetProcAddress(moduleUser32, "SetWindowPos");
