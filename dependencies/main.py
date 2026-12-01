@@ -2,9 +2,11 @@ from abc import ABC, abstractmethod
 import os
 import requests
 import re
+import subprocess
 
 from art import *
 
+# 初始定义（后续会被主函数覆盖）
 mod_parts_dir = "mod-parts"
 hooks_dir = os.path.join(mod_parts_dir, "hooks")
 
@@ -24,8 +26,7 @@ def generate_slash_block(name):
     total_padding = padding_length - len(name) - 2
     left_padding = total_padding // 2
     right_padding = total_padding - left_padding
-    content = f"""
-{line_of_slashes}
+    content = f"""{line_of_slashes}
 {line_of_slashes}
 {line_of_slashes}
 {'/' * left_padding}{name}{'/' * right_padding}
@@ -51,6 +52,9 @@ class URLProcessor(ABC):
             self.output_folder = os.path.join("dependencies", "modified-dependencies")
 
         os.makedirs(self.output_folder, exist_ok=True)
+        self.repo_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), os.pardir))
+        self.patch_file = None
 
     @abstractmethod
     def format_content(self, content):
@@ -69,6 +73,7 @@ class URLProcessor(ABC):
         with open(filepath, "w", encoding="utf-8") as file:
             file.write(content)
         print(f"Saved: {filepath}")
+        return filepath
 
     def process(self):
         content = self.download()
@@ -83,27 +88,88 @@ class URLProcessor(ABC):
         content = re.sub(r"Wh_ModAfterInit\(\)", r"Wh_ModAfterInit" + self.name + "()", content, flags=re.DOTALL)
         content = re.sub(r"Wh_ModBeforeUninit\(\)", r"Wh_ModBeforeUninit" + self.name + "()", content, flags=re.DOTALL)
         content = re.sub(r"Wh_ModUninit\(\)", r"Wh_ModUninit" + self.name + "()", content, flags=re.DOTALL)
-        content = re.sub(r"Wh_ModSettingsChanged\(\)", r"Wh_ModSettingsChanged" + self.name + "()", content, flags=re.DOTALL)
+        content = re.sub(r"\bWh_ModSettingsChanged\b", "Wh_ModSettingsChanged" + self.name, content)
         content = re.sub(r"g_taskbarViewDllLoaded", r"g_taskbarViewDllLoaded" + self.name, content, flags=re.DOTALL)
         content = self.format_content(content)
+        lines = content.splitlines(True)
+        out_lines = []
+        for i, line in enumerate(lines):
+            if '{' in line:
+                line_text = line.strip()
+                if re.search(r'\b(?:struct|class|enum|namespace)\b', line_text):
+                    out_lines.append(line)
+                    continue
+                if re.search(r'\)\s*\{', line_text) or re.search(r'\[[^\]]*\]\s*\([^\)]*\)\s*\{', line_text) or line_text.startswith(('else', 'do', 'catch')):
+                    match = re.search(r'(.*?[\)\]]\s*\{)(.*)', line)
+                    if match:
+                        suffix = re.sub(r'__STARTBUTTON_POSITION_TRAILING_SPACE__', '', match.group(2))
+                        if suffix.strip() != '':
+                            prefix = match.group(1).rstrip()
+                            suffix = match.group(2)
+                            if line.endswith('\n') and not suffix.endswith('\n'):
+                                suffix += '\n'
+                            out_lines.append(prefix + '\n')
+                            out_lines.append('  Wh_Log(L"."); ' + suffix.lstrip())
+                            continue
+                    out_lines.append(line)
+                    j = i + 1
+                    while j < len(lines) and (lines[j].strip() == '' or lines[j].lstrip().startswith('//')):
+                        j += 1
+                    if re.search(r'\[[^\]]*\]\s*\{', line_text) and j < len(lines) and re.match(r'\s*Wh_Log\(', lines[j]):
+                        continue
+                    if j < len(lines):
+                        next_line = lines[j].lstrip()
+                        if not next_line.startswith('Wh_Log(L".");'):
+                            if line_text.startswith(('if ', 'else')):
+                                skip_if = re.search(r'\b(g_notificationCenterOriginalX|g_controlCenterOriginalX|widgetLeftmost|shouldRestoreNotificationCenter|shouldRestoreControlCenter|isNewNotificationCenterWindow|isNewControlCenterWindow|X != restoreX|!hWnd \|\| !IsWindow\(hWnd\))\b', line_text)
+                                if not skip_if:
+                                    out_lines.append('  Wh_Log(L".");\n')
+                            else:
+                                out_lines.append('  Wh_Log(L".");\n')
+                else:
+                    out_lines.append(line)
+            else:
+                out_lines.append(line)
+        content = ''.join(out_lines)
         content = re.sub(r"^\s+//\s.*?$", "\n", content, flags=re.DOTALL | re.MULTILINE)
+        content = re.sub(r'[ \t]*\n', '\n', content, flags=re.DOTALL | re.MULTILINE)
         content = re.sub("\n+", "\n", content, flags=re.DOTALL | re.MULTILINE)
         content = generate_slash_block(self.name) + content
 
-        content = re.sub(r'[ \t]*\n', '\n', content)  # remove whitespace-only lines
+        content = content.replace('__STARTBUTTON_POSITION_BLANK_LINE__', '    \n')
+        content = content.replace('__STARTBUTTON_POSITION_TRAILING_SPACE__', ' ')
         content = re.sub(r'\n+', '\n', content).strip()
 
         filename = self.url.split("/")[-1] or "output.mod"
 
         self.save(content, filename)
+        self.apply_patch()
+
+    def apply_patch(self):
+        if not self.patch_file:
+            return
+        patch_path = os.path.join(self.repo_root, self.patch_file)
+        if not os.path.exists(patch_path):
+            return
+        try:
+            subprocess.run([
+                "git",
+                "apply",
+                patch_path,
+            ], cwd=self.repo_root, check=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"Failed to apply patch {patch_path}: {exc}") from exc
 
 
 ######################################################################
 
 class TaskbarIconSizeMod(URLProcessor):
-    def __init__(self):
-        url = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/refs/heads/main/mods/taskbar-icon-size.wh.cpp"
+    def __init__(self, hash_sha: str = "refs/heads/main"):
+        base_url_template = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/{}/mods/taskbar-icon-size.wh.cpp"
+        url = base_url_template.format(hash_sha)
         super().__init__(url, "TBIconSize", "a")
+        self.patch_file = os.path.join("dependencies", "patches", "a_taskbar-icon-size.patch")
 
     def format_content(self, content):
         content = re.sub(r'Wh_GetIntSetting\(L\"IconSize\"\)', 'Wh_GetIntSetting(L"TaskbarIconSize")', content, flags=re.DOTALL)
@@ -114,18 +180,6 @@ class TaskbarIconSizeMod(URLProcessor):
         {read_file(os.path.join(mod_parts_dir, "g_settings.cpp"))}
         {read_file(os.path.join(mod_parts_dir, "top-level-variables.cpp"))}
 
-        std::wstring GetMonitorName(HMONITOR monitor) {{
-            MONITORINFOEX monitorInfo = {{}};
-            monitorInfo.cbSize = sizeof(MONITORINFOEX);
-            if (monitor && GetMonitorInfo(monitor, &monitorInfo)) {{
-                return std::wstring(monitorInfo.szDevice);
-            }}
-            return L"default";
-        }}
-        std::wstring GetMonitorName(HWND hwnd) {{
-            HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            return GetMonitorName(monitor);
-        }}        
         STDAPI GetDpiForMonitor"""
 
         content = re.sub(
@@ -160,6 +214,36 @@ void LoadSettingsTBIconSize() {
 }
     """, content, flags=re.DOTALL)
 
+        pattern = r"#if defined\(_M_X64\)\s+const BYTE\* start =\s*\r?\n\s+\(const BYTE\*\)SystemTrayController_UpdateFrameSize_SymbolAddress;\s+const BYTE\* end = start \+ 0x200;\s+"
+        replacement = r"""#if defined(_M_X64)
+        {
+            const std::regex regexMovsdLoad(R"(movsd\s+xmm\d+,\s*qword ptr \[rcx\+0x([0-9a-f]+)\])", std::regex_constants::icase);
+            size_t candidate = OffsetFromAssemblyRegex((void*)SystemTrayController_UpdateFrameSize_SymbolAddress, 0, regexMovsdLoad, 128);
+            if (candidate) {
+                LONG offsetValue = static_cast<LONG>(candidate);
+                if (offsetValue <= 0xFFFF) {
+                    Wh_Log(L"lastHeightOffset=0x%X", offsetValue);
+                    return offsetValue;
+                }
+            }
+        }
+        {
+            const std::regex regexMovsdStore(R"(movsd\s+qword ptr \[rcx\+0x([0-9a-f]+)\],\s*xmm\d+)", std::regex_constants::icase);
+            size_t candidate = OffsetFromAssemblyRegex((void*)SystemTrayController_UpdateFrameSize_SymbolAddress, 0, regexMovsdStore, 128);
+            if (candidate) {
+                LONG offsetValue = static_cast<LONG>(candidate);
+                if (offsetValue <= 0xFFFF) {
+                    Wh_Log(L"lastHeightOffset=0x%X", offsetValue);
+                    return offsetValue;
+                }
+            }
+        }
+        const BYTE* start =
+            (const BYTE*)SystemTrayController_UpdateFrameSize_SymbolAddress;
+        const BYTE* end = start + 0x200;
+"""
+        content = re.sub(pattern, lambda _: replacement, content, flags=re.MULTILINE)
+
         return content
 
 
@@ -167,8 +251,9 @@ void LoadSettingsTBIconSize() {
 
 
 class StartButtonPosition(URLProcessor):
-    def __init__(self):
-        url = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/refs/heads/main/mods/taskbar-start-button-position.wh.cpp"
+    def __init__(self, hash_sha: str = "refs/heads/main"):
+        base_url_template = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/{}/mods/taskbar-start-button-position.wh.cpp"
+        url = base_url_template.format(hash_sha)
         super().__init__(url, "StartButtonPosition", "b")
 
     def format_content(self, content):
@@ -178,22 +263,39 @@ class StartButtonPosition(URLProcessor):
         content = re.sub(r"} g_settings_startbuttonposition;", ";bool MoveFlyoutNotificationCenter=true;} g_settings_startbuttonposition;", content, flags=re.DOTALL)
 
         content = re.sub(r"HRESULT WINAPI IUIElement_Arrange_Hook", "HRESULT WINAPI IUIElement_Arrange_Hook_" + self.name, content, flags=re.DOTALL)
+        arrange_hook_pattern = fr"IUIElement_Arrange_Hook(?!_{re.escape(self.name)})"
+        content = re.sub(arrange_hook_pattern, "IUIElement_Arrange_Hook_" + self.name, content, flags=re.DOTALL)
         content = re.sub(r"std::wstring processFileName = GetProcessFileName\(processId\);",
-                         "TCHAR className[256];GetClassName(hwnd, className, 256);std::wstring windowClassName(className);\nstd::wstring processFileName = GetProcessFileName(processId);\nWh_Log(L\"process: %s, windowClassName: %s\",processFileName.c_str(),windowClassName.c_str());", content,
+                         "TCHAR className[256];GetClassName(hwnd, className, 256);std::wstring windowClassName(className);\n    std::wstring processFileName = GetProcessFileName(processId);\n  Wh_Log(L\"process: %s, windowClassName: %s\",processFileName.c_str(),windowClassName.c_str());\n__STARTBUTTON_POSITION_BLANK_LINE__\n", content,
                          flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"SearchHost,", "SearchHost,ShellExperienceHost,", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"target = Target::SearchHost;\s+}", """target = Target::SearchHost;
-    }else if (_wcsicmp(processFileName.c_str(), L"ShellExperienceHost.exe") == 0) {
-        target = Target::ShellExperienceHost;
+    } else if (_wcsicmp(processFileName.c_str(), L\"ShellExperienceHost.exe\") == 0) {__STARTBUTTON_POSITION_TRAILING_SPACE__\n        target = Target::ShellExperienceHost;
     } """, content, flags=re.MULTILINE | re.DOTALL)
-
+        content = re.sub(r"if \(_wcsicmp\(processFileName\.c_str\(\), L\"SearchHost\.exe\"\) == 0\) \{\s*target = DwmTarget::SearchHost;\s*\} else \{\s*return original\(\);\s*\}",
+                         """if (_wcsicmp(processFileName.c_str(), L"SearchHost.exe") == 0) {
+        target = DwmTarget::SearchHost;
+    } else if (_wcsicmp(processFileName.c_str(), L"ShellExperienceHost.exe") == 0) {__STARTBUTTON_POSITION_TRAILING_SPACE__
+  Wh_Log(L".");
+        target = DwmTarget::ShellExperienceHost;
+    } else {
+        return original();
+    }""",
+                         content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"using DwmSetWindowAttribute_t = decltype\(&DwmSetWindowAttribute\);\s*DwmSetWindowAttribute_t DwmSetWindowAttribute_Original;",
+                         "bool IsNotificationCenterWindowCandidate(HWND hWnd,\n                                         const std::wstring& processFileName,\n                                         const std::wstring& windowClassName,\n                                         int left,\n                                         int width);\nBOOL WINAPI SetWindowPos_Hook(HWND hWnd, HWND hWndInsertAfter, int X, int Y, int cx, int cy, UINT uFlags);\nusing DwmSetWindowAttribute_t = decltype(&DwmSetWindowAttribute);\nDwmSetWindowAttribute_t DwmSetWindowAttribute_Original;",
+                         content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(
+            r"if \(target == DwmTarget::SearchHost\) \{.*?\n\}\n\nnamespace StartMenuUI \{",
+            "const bool isNotificationCenter =\n      IsNotificationCenterWindowCandidate(hwnd, processFileName,\n                        windowClassName, x, cx);\n    if (target == DwmTarget::SearchHost) {\n  Wh_Log(L\".\");\n        int xNew;\n        if (g_settings_startbuttonposition.startMenuOnTheLeft) {\n  Wh_Log(L\".\");\n            if (x == monitorInfo.rcWork.left) {\n  Wh_Log(L\".\");\n                return original();\n            }\n            xNew = monitorInfo.rcWork.left;\n            g_searchMenuWnd = hwnd;\n            g_searchMenuOriginalX = x;\n        } else {\n            if (!g_searchMenuOriginalX) {\n  Wh_Log(L\".\");\n                return original();\n            }\n            xNew = g_searchMenuOriginalX;\n            g_searchMenuWnd = nullptr;\n            g_searchMenuOriginalX = 0;\n        }\n        if (xNew == x) {\n  Wh_Log(L\".\");\n            return original();\n        }\n        x = xNew;\n    }\n    else if (target == DwmTarget::ShellExperienceHost) {\n  Wh_Log(L\".\");\n      const bool moveNotificationCenter =\n          Wh_GetIntSetting(L\"MoveFlyoutNotificationCenter\") != 0;\n      if (!isNotificationCenter || !moveNotificationCenter ||\n        g_unloading) {\n    Wh_Log(L\".\");\n        return original();\n      }\n          int lastRecordedTrayRightMostEdgeForMonitor = taskbarState ? taskbarState->lastRightMostEdgeTray : Wh_GetIntValue((L\"lastRightMostEdgeTray_\" + monitorName).c_str(), -1);\n        float lastLeftMostEdgeTray = taskbarState ? taskbarState->lastLeftMostEdgeTray : static_cast<float>(Wh_GetIntValue((L\"lastLeftMostEdgeTray_\" + monitorName).c_str(), -1));\n        float dpiScale = monitorDpiX / 96.0f;\n        float absRootWidth = taskbarState && taskbarState->lastRootWidth > 0.0f\n                               ? taskbarState->lastRootWidth * dpiScale\n                               : static_cast<float>(monitorInfo.rcMonitor.right - monitorInfo.rcMonitor.left);\n        if (lastRecordedTrayRightMostEdgeForMonitor < 1 ||\n          (lastLeftMostEdgeTray > 0.0f && (x + (cx / 2.0f)) < (lastLeftMostEdgeTray * dpiScale))) {\n    Wh_Log(L\".\");\n        return original();\n      }\n        g_notificationCenterWnd = hwnd;\n        if (g_notificationCenterOriginalX < 0) {\n            g_notificationCenterOriginalX = x;\n      }\n        const bool alignFlyoutInner = Wh_GetIntSetting(L\"AlignFlyoutInner\") != 0;\n        x = static_cast<int>(lastRecordedTrayRightMostEdgeForMonitor * dpiScale -\n                           (alignFlyoutInner ? (cx - (12 * dpiScale))\n                                             : (cx / 2.0f)));\n        x = std::max(0, std::min(x, static_cast<int>(absRootWidth - cx)));\n        SetWindowPos(hwnd, nullptr, x, y, cx, cy,\n                       SWP_NOZORDER | SWP_NOACTIVATE);\n      return original();\n    }\n    SetWindowPos(hwnd, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);\n    return original();\n}\nnamespace StartMenuUI {",
+            content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(r"bool IsNotificationCenterWindow\(HWND hWnd, const std::wstring& processFileName\);\s*bool IsControlCenterWindowByTitle\(HWND hWnd, const std::wstring& processFileName\);\s*bool IsLikelyDefaultRightAlignedFlyout\(HWND hWnd, int left, int width\);\s*bool IsLikelyTrayAlignedNotificationFlyout\(HWND hWnd, int left, int width\);\s*bool IsNotificationCenterWindowCandidate\(HWND hWnd,\s*const std::wstring& processFileName,\s*const std::wstring& windowClassName,\s*int left,\s*int width\);\s*bool IsControlCenterWindowCandidate\(HWND hWnd,\s*const std::wstring& processFileName,\s*const std::wstring& windowClassName,\s*int width\);",
+                         "bool IsNotificationCenterWindowCandidate(HWND hWnd,\n                                         const std::wstring& processFileName,\n                                         const std::wstring& windowClassName,\n                                         int left,\n                                         int width);\nBOOL WINAPI SetWindowPos_Hook(HWND hWnd, HWND hWndInsertAfter, int X, int Y, int cx, int cy, UINT uFlags);",
+                         content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"GetMonitorInfo\(monitor, &monitorInfo\);", """GetMonitorInfo(monitor, &monitorInfo);
     auto monitorName = GetMonitorName(monitor);
     auto iterationTbStates = g_taskbarStates.find(monitorName);
-    if (iterationTbStates == g_taskbarStates.end()) {
-      return original();
-    }
-    TaskbarState& taskbarState = iterationTbStates->second;
+    TaskbarState* taskbarState = iterationTbStates != g_taskbarStates.end() ? &iterationTbStates->second : nullptr;
 """, content, flags=re.MULTILINE | re.DOTALL)
 
         content = re.sub(r"if \(target == Target::StartMenu\).*?\}\s+SetWindowPos", """
@@ -278,14 +380,17 @@ SetWindowPos""", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"HWND FindCurrentProcessTaskbarWnd\(.*?(?:^}$)", "", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"AugmentedEntryPointButton_UpdateButtonPadding_t[\s\w\d]*?AugmentedEntryPointButton_UpdateButtonPadding_Original;", "", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"AugmentedEntryPointButton_UpdateButtonPadding_Hook", "AugmentedEntryPointButton_UpdateButtonPadding_Hook_" + self.name, content, flags=re.MULTILINE | re.DOTALL)
-        content = re.sub(r"HookTaskbarViewDllSymbols", "HookTaskbarViewDllSymbols" + self.name, content, flags=re.MULTILINE | re.DOTALL)
+        pattern = fr"HookTaskbarDllSymbols(?!{re.escape(self.name)})"
+        content = re.sub(pattern, "HookTaskbarDllSymbols" + self.name, content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"HMODULE GetTaskbarViewModuleHandle\(.*?(?:^}$)", "", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"LoadLibraryExW_t LoadLibraryExW_Original;", "", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"LoadLibraryExW_Hook", "LoadLibraryExW_Hook_" + self.name, content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"bool ApplyStyle\(.*?(?:^}$)", "", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"element\.Dispatcher\(\)\.TryRunAsync\(\s+winrt::Windows::UI::Core::CoreDispatcherPriority::High,\s+\[element\]\(\) {", "element.Dispatcher().TryRunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High,[element]() { \\n", content,
                          flags=re.MULTILINE | re.DOTALL)
-        content = re.sub(r"if \(!xamlRoot\) \{", "if (!xamlRoot) {g_already_requested_debounce_initializing=false;\n", content, flags=re.DOTALL | re.MULTILINE)
+        content = re.sub(r"if \(!xamlRoot\) \{", "if (!xamlRoot) {\n  Wh_Log(L\".\");g_already_requested_debounce_initializing=false;\n", content, flags=re.DOTALL | re.MULTILINE)
+
+        content = re.sub(r"RunFromWindowThread\(\s*hTaskbarWnd, \[\]\(void\* pParam\) \{\s*ApplySettingsFromTaskbarThread\(\); \}, 0\);", "RunFromWindowThread(\n        hTaskbarWnd, [](void* pParam) {\n  Wh_Log(L\".\"); ApplySettingsFromTaskbarThread(); }, 0);", content, flags=re.DOTALL)
 
         content = re.sub(r"margin\.Right = 0;", "", content, flags=re.DOTALL | re.MULTILINE)
         content = re.sub(r"margin\.Right = -width;", "", content, flags=re.DOTALL)
@@ -314,32 +419,71 @@ std::wstring monitorName = GetMonitorName(hWnd);
 }
 """,
                          content, flags=re.DOTALL | re.MULTILINE)
-        content = re.sub(r"void Wh_ModUninitStartButtonPosition\(\) {", "void Wh_ModUninitStartButtonPosition() {if(true)return;", content, flags=re.MULTILINE | re.DOTALL)
+
+        content = content.replace(
+            "ExperienceToggleButton_UpdateButtonPadding_t\n    ExperienceToggleButton_UpdateButtonPadding_Original;",
+            "ExperienceToggleButton_UpdateButtonPadding_t\n    ExperienceToggleButton_UpdateButtonPadding_Original_StartButtonPosition;"
+        )
+        content = content.replace(
+            "void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook(void* pThis) {",
+            "void WINAPI ExperienceToggleButton_UpdateButtonPadding_Hook_StartButtonPosition(void* pThis) {"
+        )
+        content = content.replace(
+            "&ExperienceToggleButton_UpdateButtonPadding_Original,\n            ExperienceToggleButton_UpdateButtonPadding_Hook,",
+            "&ExperienceToggleButton_UpdateButtonPadding_Original_StartButtonPosition,\n            ExperienceToggleButton_UpdateButtonPadding_Hook_StartButtonPosition,"
+        )
 
         # hooks
         content = re.sub(r"WindhawkUtils::SYMBOL_HOOK taskbarDllHooks\[\] = \{", fr"WindhawkUtils::SYMBOL_HOOK taskbarDllHooks[] = {{{read_file(os.path.join(hooks_dir, 'taskbar.dll_sigs.cpp'))}", content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"WindhawkUtils::SYMBOL_HOOK symbolHooks\[\] = \{", fr"WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {{{read_file(os.path.join(hooks_dir, 'Taskbar.View.dll_sigs.cpp'))}", content, flags=re.MULTILINE | re.DOTALL)
 
-        content = re.sub(r"bool HookTaskbarDllSymbolsStartButtonPosition\(\) \{", fr"""{read_file(os.path.join(hooks_dir, "taskbar.dll_methods.cpp"))}
-bool HookTaskbarDllSymbolsStartButtonPosition() {{""", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(
+            r"bool HookTaskbarDllSymbolsStartButtonPosition\(\) \{",
+            fr"""{read_file(os.path.join(hooks_dir, "taskbar.dll_methods.cpp"))}
+bool HookTaskbarDllSymbolsStartButtonPosition() {{""",
+            content,
+            flags=re.MULTILINE | re.DOTALL
+        )
 
-        content = re.sub(r"bool HookTaskbarViewDllSymbolsStartButtonPosition\(HMODULE module\) \{", fr"""{read_file(os.path.join(hooks_dir, "Taskbar.View.dll_methods.cpp"))}
-bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {{""", content, flags=re.MULTILINE | re.DOTALL)
+        content = re.sub(
+            r"bool HookTaskbarViewDllSymbols\(HMODULE module\) \{",
+            fr"""{read_file(os.path.join(hooks_dir, "Taskbar.View.dll_methods.cpp"))}
+bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {{""",
+            content,
+            flags=re.MULTILINE | re.DOTALL
+        )
+
+        content = re.sub(
+            r"BOOL Wh_ModSettingsChangedStartButtonPosition\(BOOL\* bReload\)",
+            "BOOL Wh_ModSettingsChangedStartButtonPosition()",
+            content,
+            flags=re.MULTILINE | re.DOTALL
+        )
+        content = re.sub(
+            r"Wh_ModSettingsChangedStartButtonPosition\(BOOL\* bReload\)",
+            "Wh_ModSettingsChangedStartButtonPosition()",
+            content,
+            flags=re.MULTILINE | re.DOTALL
+        )
 
         content = re.sub(r"Wh_GetIntSetting\(L\"startMenuOnTheLeft\"\);", """Wh_GetIntSetting(L\"MoveFlyoutStartMenu\");
 g_settings_startbuttonposition.MoveFlyoutNotificationCenter = Wh_GetIntSetting(L"MoveFlyoutNotificationCenter");
 """, content, flags=re.MULTILINE | re.DOTALL)
         content = re.sub(r"Wh_GetIntSetting\(L\"startMenuWidth\"\);", "660;", content, flags=re.MULTILINE | re.DOTALL)
-
-        content = "bool ApplyStyle(FrameworkElement const& element, std::wstring monitorName);\nbool InitializeDebounce();\nDispatcherTimer debounceTimer{nullptr};\n\n" + content
+        content = content.replace(
+            'HWND g_searchMenuWnd;\nint g_searchMenuOriginalX;\n',
+            'HWND g_searchMenuWnd;\nint g_searchMenuOriginalX;\nHWND g_controlCenterWnd;\nint g_controlCenterOriginalX = -1;\nbool g_controlCenterRestorePending = false;\nHWND g_notificationCenterWnd;\nint g_notificationCenterOriginalX = -1;\nbool g_notificationCenterRestorePending = false;\n'
+        )
+        content = "bool ApplyStyle(FrameworkElement const& element, std::wstring monitorName);\nbool SyncNotificationCenterWindowPosition(bool restoreOriginal);\nbool SyncControlCenterWindowPosition(bool restoreOriginal);\nvoid Wh_ModAfterInitStartButtonPosition();\nbool InitializeDebounce();\nDispatcherTimer debounceTimer{nullptr};\n\n" + content
         return content
 
 
 ######################################################################
 
 class TaskbarStylerMod(URLProcessor):
-    def __init__(self):
-        url = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/refs/heads/main/mods/windows-11-taskbar-styler.wh.cpp"
+    def __init__(self, hash_sha: str = "refs/heads/main"):
+        base_url_template = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/{}/mods/windows-11-taskbar-styler.wh.cpp"
+        url = base_url_template.format(hash_sha)
         super().__init__(url, "BlurBrush", "c")
 
     def format_content(self, content):
@@ -360,17 +504,24 @@ def generate_mod_art():
 
 def process_all_mods():
     generate_mod_art()
-    processors = [
-        TaskbarIconSizeMod(),
-        StartButtonPosition(),
-        # TaskbarStylerMod()
+    mods = [
+        TaskbarIconSizeMod(hash_sha="c4d4cec"),
+        StartButtonPosition(hash_sha="862ba36"),
+        # TaskbarStylerMod(hash_sha="423d961"), 
     ]
 
-    for processor in processors:
-        processor.process()
+    for m in mods:
+        try:
+            print(f"Processing: {m.name} \n  | download links: {m.url}")
+            m.process()
+        except Exception as e:
+            print(f"Failed processing {m.name}: {e}")
 
 
 if __name__ == "__main__":
-    mod_parts_dir = r"C:\Users\bbwi\Documents\GitHub\windhawk-taskbar-centered-condensed\mod-parts"
+    script_path = os.path.abspath(__file__)
+    script_dir = os.path.dirname(script_path)
+    mod_parts_dir = os.path.normpath(os.path.join(script_dir, "..", "mod-parts"))
     hooks_dir = os.path.join(mod_parts_dir, "hooks")
+    
     process_all_mods()
