@@ -1,0 +1,32 @@
+diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp
+--- a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp
++++ b/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp
+@@ -1810,12 +1424,22 @@
+ }
+ 
+ void LoadSettingsTBIconSize() {
+-    g_settings_tbiconsize.taskbarHeight = Wh_GetIntSetting(L"TaskbarHeight");
+-    g_settings_tbiconsize.iconSize = Wh_GetIntSetting(L"IconSize");
+-    g_settings_tbiconsize.taskbarButtonWidth = Wh_GetIntSetting(L"TaskbarButtonWidth");
+-    g_settings_tbiconsize.iconSizeSmall = Wh_GetIntSetting(L"IconSizeSmall");
+-    g_settings_tbiconsize.taskbarButtonWidthSmall =
+-        Wh_GetIntSetting(L"TaskbarButtonWidthSmall");
++  g_settings_tbiconsize.iconSize = Wh_GetIntSetting(L"TaskbarIconSize");
++  if (g_settings_tbiconsize.iconSize <= 0) g_settings_tbiconsize.iconSize = 44;
++  g_settings_tbiconsize.iconSize=g_settings_tbiconsize.iconSize;
++  g_settings_tbiconsize.taskbarHeight = Wh_GetIntSetting(L"TaskbarHeight");
++  g_settings_tbiconsize.taskbarHeight = Wh_GetIntSetting(L"TaskbarHeight");
++  if (g_settings_tbiconsize.taskbarHeight <= 0) g_settings_tbiconsize.taskbarHeight = 78;
++  g_settings_tbiconsize.taskbarHeight = abs(g_settings_tbiconsize.taskbarHeight);
++  if (g_settings_tbiconsize.taskbarHeight > 200) g_settings_tbiconsize.taskbarHeight = 200;
++  if (g_settings_tbiconsize.taskbarHeight < 44) g_settings_tbiconsize.taskbarHeight = 44;
++  int TaskbarOffsetY = abs(Wh_GetIntSetting(L"TaskbarOffsetY"));
++  if (TaskbarOffsetY < 0) TaskbarOffsetY = 6;
++  int heightExpansion = ((Wh_GetIntSetting(L"FlatTaskbarBottomCorners") || Wh_GetIntSetting(L"FullWidthTaskbarBackground")) ? 0 : (abs(TaskbarOffsetY) * 2));
++  g_settings_tbiconsize.taskbarHeight = g_settings_tbiconsize.taskbarHeight + heightExpansion;
++  int value = Wh_GetIntSetting(L"TaskbarButtonSize");
++  if (value <= 0) value = 74;
++  g_settings_tbiconsize.taskbarButtonWidth = value;
+ }
+ 
+ HWND FindCurrentProcessTaskbarWnd() {

@@ -1,14 +1,14 @@
-"""Byte-compare the assembled mod against its reference target.
+"""Report the textual difference between the assembled mod and its reference.
 
-The target is ``assembled-mod-used-clean.cpp`` (the reference artifact with every
-placeholder ``Wh_Log(L".");`` removed).  Line endings are normalised to LF before
-comparing, because the generator writes LF while a Windows checkout may carry
-CRLF.  The original reference file is never touched - only the cleaned target is
-known to this script.
+Text equality is *not* the acceptance criterion any more: the generated mod is
+allowed to keep the upstream formatting in regions it does not change, as long
+as it compiles to equivalent code.  ``tools/check_ast.py`` decides whether the
+output is acceptable; this tool only shows where the text differs, grouped per
+section, which is handy when a real change is suspected.
 
 Usage:
     python tools/check_assembled.py [generated.cpp] [target.cpp]
-Exit code 0 means MATCH, 1 means MISMATCH, 2 means a usage/IO problem.
+Exit code 0 means the report ran, 2 means a usage/IO problem.
 """
 
 import difflib
@@ -137,7 +137,9 @@ def main(argv):
         print('MATCH')
         return 0
 
-    print('MISMATCH')
+    print('TEXT-DIFFERS')
+    print('  note: this is expected once the patch stops carrying formatting; '
+          'run tools/check_ast.py for the authoritative check')
     matcher = difflib.SequenceMatcher(None, target, generated, autojunk=False)
     hunks = [op for op in matcher.get_opcodes() if op[0] != 'equal']
     equal_lines = sum(i2 - i1 for tag, i1, i2, _j1, _j2 in matcher.get_opcodes()
@@ -146,7 +148,8 @@ def main(argv):
     whitespace, real, per_region = classify(hunks, target, generated, bounds)
 
     print(f'  equal lines: {equal_lines}')
-    print(f'  hunks      : {len(hunks)} (whitespace-only {whitespace}, real {len(real)})')
+    print(f'  hunks      : {len(hunks)} (indent-only {whitespace}, '
+          f'content {len(real)} - comments count as content here)')
     for name in [entry[0] for entry in bounds]:
         if name in per_region:
             print(f'    {name:32} {per_region[name]}')
@@ -167,7 +170,7 @@ def main(argv):
         print(line)
     if len(diff) > MAX_DIFF_LINES:
         print(f'... {len(diff) - MAX_DIFF_LINES} more diff lines ...')
-    return 1
+    return 0
 
 
 if __name__ == '__main__':

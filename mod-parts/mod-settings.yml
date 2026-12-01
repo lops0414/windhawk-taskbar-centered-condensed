@@ -23,6 +23,11 @@
   $description: Adjust the space between the task area and the tray area (Default is 10)
   $type: unsigned int
 
+- WidgetLeftmost: false
+  $name: Place widget on leftmost side
+  $description: When enabled, the taskbar widget is moved to the leftmost side instead of its default position
+  $type: bool
+
 - TaskbarBackgroundHorizontalPadding: 2
   $name: Taskbar background horizontal padding
   $description: Set the horizontal padding on both sides of the taskbar background (Default is 2)
@@ -128,6 +133,11 @@
   $name: Tray button size
   $description: Set the size (width and height) of tray buttons. Minimum is 20. (Default is 30)
   $type: unsigned int
+
+- WidgetLeftmost: false
+  $name: Place widget on leftmost side
+  $description: When enabled, the taskbar widget is moved to the leftmost side instead of its default position
+  $type: bool
 
 - MoveFlyoutStartMenu: true
   $name: Move Start Menu with Taskbar

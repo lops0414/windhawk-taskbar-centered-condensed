@@ -1,6 +1,11 @@
 import glob
 import os
 import re
+import sys
+
+# @version is locked while the assembled output is being reconciled against the
+# reference artifact; override with `python assemble-mod.py --version X.Y.Z`.
+LOCKED_VERSION = "1.4.251"
 
 TYPE_MAP = {
     "signed int": "Integer (whole number)",
@@ -15,8 +20,8 @@ TYPE_MAP = {
 
 def generate_options_table(mod_settings_contents):
     blocks = [b.strip() for b in mod_settings_contents.strip().split('\n\n') if b.strip()]
-    rows = []
-    for block in blocks:
+    props = {}
+    for index, block in enumerate(blocks):
         lines = block.splitlines()
         first_line_match = re.match(r'-\s*(\S+):\s*(.*)', lines[0])
         if not first_line_match:
@@ -33,7 +38,8 @@ def generate_options_table(mod_settings_contents):
             elif line.startswith('$type:'):
                 type_info = line.split(':', 1)[1].strip()
         user_friendly_type = TYPE_MAP.get(type_info, type_info)
-        rows.append((prop_code, name, description, user_friendly_type))
+        props[prop] = (index, (prop_code, name, description, user_friendly_type))
+    rows = [row for _, row in sorted(props.values(), key=lambda item: item[0])]
 
     header = "| Property | Name | Description | Accepted values |\n| --- | --- | --- | --- |"
     table_rows = "\n".join(f"| {prop} | {name} | {desc} | {type} |" for prop, name, desc, type in rows)
@@ -65,55 +71,28 @@ def write_file(path, content):
         f.write(content)
 
 
-def get_next_patch_version(version_file_path):
+def read_version(version_file_path):
     if not os.path.exists(version_file_path):
-        write_file(version_file_path, '0')
-        return 0
-    with open(version_file_path, 'r+') as f:
-        try:
-            patch = int(f.read().strip())
-        except ValueError:
-            patch = 0
-        patch += 1
-        f.seek(0)
-        f.write(str(patch))
-        f.truncate()
-    return patch
+        return None
+    with open(version_file_path, 'r', encoding='utf-8') as f:
+        version = f.read().strip()
+    return version if version else None
 
 
-def get_next_patch_version(version_file_path):
-    if not os.path.exists(version_file_path):
-        return 0
-    with open(version_file_path, 'r') as f:
-        last_version = f.read().strip()
-    try:
-        major_minor_file, patch_file = last_version.rsplit('.', 1)
-        patch_file = int(patch_file)
-    except ValueError:
-        # fallback in case of malformed version file
-        return 0
-    return patch_file + 1
-
-
-def main(major_minor="1.4"):
+def main(major_minor="1.4", version_override=None):
     base_dir = os.path.dirname(os.path.abspath(__file__))
     version_file_path = os.path.join(base_dir, 'mod-parts', 'mod-build-version.txt')
 
-    if os.path.exists(version_file_path):
-        with open(version_file_path, 'r') as f:
-            current_version = f.read().strip()
-        current_major_minor = '.'.join(current_version.split('.')[:2])
-    else:
-        current_major_minor = None
+    # The version is locked on purpose: while the assembled output is being
+    # reconciled against the reference artifact, an auto-incremented @version
+    # would make every run differ in the header and hide real diffs.
+    version = version_override or LOCKED_VERSION or f"{major_minor}.0"
+    current_version = read_version(version_file_path)
+    if current_version is not None and current_version != version:
+        print(f"warning: {version_file_path} holds {current_version}, "
+              f"locking it to {version}")
 
-    if current_major_minor != major_minor:
-        patch = 0  # reset patch
-    else:
-        patch = get_next_patch_version(version_file_path)
-
-    version = f"{major_minor}.{patch}"
-
-    with open(version_file_path, 'w') as f:
+    with open(version_file_path, 'w', encoding='utf-8') as f:
         f.write(version)
 
     readme_path = os.path.join(base_dir, 'README.md')
@@ -125,19 +104,21 @@ def main(major_minor="1.4"):
     mod_settings_contents = read_file(os.path.join(base_dir, 'mod-parts', 'mod-settings.yml'))
 
     options_table = generate_options_table(mod_settings_contents)
-    options_section = f"# Options\n\n{options_table}\n"
+    options_section = f"# Options\n{options_table}\n"
 
-    readme_no_options = remove_options_section(readme_contents)
-    new_readme_contents = f"{readme_no_options}\n\n{options_section}".strip()
+    readme_no_options = remove_options_section(readme_contents).rstrip()
+    new_readme_contents = f"{readme_no_options}\n{options_section}".strip()
     with open(readme_path, 'w', encoding='utf-8') as f:
         f.write(new_readme_contents)
 
     new_readme_for_header = new_readme_contents  # Use the updated README
     header_contents = header_contents.replace('{read_me_contents}', new_readme_for_header.strip())
-    header_contents = header_contents.replace('{mod_settings}', re.sub(r'^\s*\$type:.*$', '', mod_settings_contents, flags=re.MULTILINE).strip())
+    mod_settings_block = re.sub(r'^\s*\$type:.*$', '', mod_settings_contents, flags=re.MULTILINE).strip()
+    mod_settings_block = re.sub(r'\n{2,}', '\n', mod_settings_block)
+    header_contents = header_contents.replace('{mod_settings}', mod_settings_block)
     header_contents = header_contents.replace('{version_code}', version)
 
-    merged_contents = header_contents + "\n\n"
+    merged_contents = header_contents.rstrip() + "\n"
     dependency_files = sorted(
         path
         for path in glob.glob(os.path.join(dependencies_dir_path, '*.cpp'))
@@ -145,34 +126,33 @@ def main(major_minor="1.4"):
     )
     for cpp_file_path in dependency_files:
         with open(cpp_file_path, 'r', encoding='utf-8') as f:
-            cpp_contents = f.read()
-            merged_contents += f"{cpp_contents}\n\n"
+            cpp_contents = f.read().rstrip('\n')
+            merged_contents += f"{cpp_contents}\n"
 
-    merged_contents = f"""
-{merged_contents.strip()}
+    # The reference artifact keeps each mod-part's own line layout and joins the
+    # header, the dependency mods and the parts with a single newline. Debug-log
+    # injection and blank-line collapsing are gone: they made the injection point
+    # depend on surrounding code, which is what kept the output from converging.
+    part_files = [
+        'ascii-art-and-imports.cpp',
+        'utils-style-xml.cpp',
+        'utils-string.cpp',
+        'utils-debouncer.cpp',
+        'utils-apply-style-helpers.cpp',
+        'win-dock-mod.cpp',
+    ]
+    chunks = [merged_contents.strip()]
+    for part_name in part_files:
+        chunks.append(read_file(os.path.join(base_dir, 'mod-parts', part_name)).strip())
+    merged_contents = "\n".join(chunks)
 
-{read_file(os.path.join(base_dir, 'mod-parts', 'ascii-art-and-imports.cpp')).strip()}
-
-{read_file(os.path.join(base_dir, 'mod-parts', 'utils-style-xml.cpp')).strip()}
-
-{read_file(os.path.join(base_dir, 'mod-parts', 'utils-string.cpp')).strip()}
-
-{read_file(os.path.join(base_dir, 'mod-parts', 'utils-debouncer.cpp')).strip()}
-
-{read_file(os.path.join(base_dir, 'mod-parts', 'utils-apply-style-helpers.cpp')).strip()}
-
-{read_file(os.path.join(base_dir, 'mod-parts', 'win-dock-mod.cpp')).strip()}
-"""
-
-    merged_contents = re.sub(r'[ \t]*\n', '\n', merged_contents)  # remove whitespace-only lines
-    merged_contents = re.sub(r'\n+', '\n', merged_contents).strip()
     merged_contents = merged_contents.replace("LoadLibrary(L", "GetModuleHandle(L")
-    merged_contents = merged_contents.replace(") {", ") {\n  Wh_Log(L\".\");")
     merged_contents = merged_contents.replace(
         "WindhawkUtils::Wh_SetFunctionHookT",
         "WindhawkUtils::SetFunctionHook",
     )
-    with open(output_path, 'w', encoding='utf-8') as f:
+    merged_contents = merged_contents.strip()
+    with open(output_path, 'w', encoding='utf-8', newline='') as f:
         f.write(merged_contents)
 
     print("Saved assembled mod")
@@ -181,5 +161,13 @@ def main(major_minor="1.4"):
 if __name__ == '__main__':
     from dependencies import main as dependency_maker
 
+    version_override = None
+    argv = sys.argv[1:]
+    for index, arg in enumerate(argv):
+        if arg == '--version' and index + 1 < len(argv):
+            version_override = argv[index + 1]
+        elif arg.startswith('--version='):
+            version_override = arg.split('=', 1)[1]
+
     dependency_maker.process_all_mods()
-    main()
+    main(version_override=version_override)

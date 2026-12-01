@@ -1,11 +1,9 @@
-
 std::wstring EscapeXmlAttribute(std::wstring_view data) {
   std::wstring buffer;
   buffer.reserve(data.size());
   for (wchar_t c : data) buffer.append((c == L'&') ? L"&amp;" : (c == L'\"') ? L"&quot;" : (c == L'<') ? L"&lt;" : (c == L'>') ? L"&gt;" : std::wstring(1, c));
   return buffer;
 }
-
 Style GetStyleFromXamlSetters(const std::wstring_view type, const std::wstring_view xamlStyleSetters, std::wstring& outXaml) {
   std::wstring xaml =
       LR"(<ResourceDictionary
@@ -36,7 +34,6 @@ Style GetStyleFromXamlSetters(const std::wstring_view type, const std::wstring_v
   auto [styleKey, styleInspectable] = resourceDictionary.First().Current();
   return styleInspectable.as<Style>();
 }
-
 void SetElementPropertyFromString(FrameworkElement obj, const std::wstring& type, const std::wstring& propertyName, const std::wstring& propertyValue, bool isXamlValue) {
   if(!obj) return;
   std::wstring outXamlResult;
@@ -81,5 +78,5 @@ void SetElementPropertyFromString(FrameworkElement obj, const std::wstring& type
     }
   }
 }
-
-void SetElementPropertyFromString(FrameworkElement obj, const std::wstring& type, const std::wstring& propertyName, const std::wstring& propertyValue) { return SetElementPropertyFromString(obj, type, propertyName, propertyValue, false); }
+void SetElementPropertyFromString(FrameworkElement obj, const std::wstring& type, const std::wstring& propertyName, const std::wstring& propertyValue) {
+  return SetElementPropertyFromString(obj, type, propertyName, propertyValue, false); }
