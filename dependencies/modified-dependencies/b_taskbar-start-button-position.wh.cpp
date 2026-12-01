@@ -12,6 +12,9 @@
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 bool ApplyStyle(FrameworkElement const& element, std::wstring monitorName);
+bool SyncNotificationCenterWindowPosition(bool restoreOriginal);
+bool SyncControlCenterWindowPosition(bool restoreOriginal);
+void Wh_ModAfterInitStartButtonPosition();
 bool InitializeDebounce();
 DispatcherTimer debounceTimer{nullptr};
 #include <windhawk_utils.h>
@@ -43,6 +46,12 @@ std::atomic<bool> g_taskbarViewDllLoadedStartButtonPosition;
 thread_local bool g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride;
 HWND g_searchMenuWnd;
 int g_searchMenuOriginalX;
+HWND g_controlCenterWnd;
+int g_controlCenterOriginalX = -1;
+bool g_controlCenterRestorePending = false;
+HWND g_notificationCenterWnd;
+int g_notificationCenterOriginalX = -1;
+bool g_notificationCenterRestorePending = false;
 STDAPI GetDpiForMonitor(HMONITOR hmonitor,
                         MONITOR_DPI_TYPE dpiType,
                         UINT* dpiX,
@@ -186,7 +195,8 @@ void ApplySettingsFromTaskbarThread() {
             } else {
                 return TRUE;
             }
-            if (!xamlRoot) {g_already_requested_debounce_initializing=false;
+            if (!xamlRoot) {
+  g_already_requested_debounce_initializing=false;
                 Wh_Log(L"Getting XamlRoot failed");
                 return TRUE;
             }
@@ -216,7 +226,8 @@ std::wstring monitorName = GetMonitorName(hWnd);
 }
 void ApplySettingsStartButtonPosition(HWND hTaskbarWnd) {
     RunFromWindowThread(
-        hTaskbarWnd, [](void* pParam) { ApplySettingsFromTaskbarThread(); }, 0);
+        hTaskbarWnd, [](void* pParam) {
+  ApplySettingsFromTaskbarThread(); }, 0);
 }
 using IUIElement_Arrange_t =
     HRESULT(WINAPI*)(void* pThis, winrt::Windows::Foundation::Rect rect);
@@ -711,6 +722,12 @@ std::wstring GetProcessFileName(DWORD dwProcessId) {
     processFileNameUpper++;
     return processFileNameUpper;
 }
+bool IsNotificationCenterWindowCandidate(HWND hWnd,
+                                         const std::wstring& processFileName,
+                                         const std::wstring& windowClassName,
+                                         int left,
+                                         int width);
+BOOL WINAPI SetWindowPos_Hook(HWND hWnd, HWND hWndInsertAfter, int X, int Y, int cx, int cy, UINT uFlags);
 using DwmSetWindowAttribute_t = decltype(&DwmSetWindowAttribute);
 DwmSetWindowAttribute_t DwmSetWindowAttribute_Original;
 HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
@@ -734,14 +751,17 @@ HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
         return original();
     }
     TCHAR className[256];GetClassName(hwnd, className, 256);std::wstring windowClassName(className);
-std::wstring processFileName = GetProcessFileName(processId);
-Wh_Log(L"process: %s, windowClassName: %s",processFileName.c_str(),windowClassName.c_str());
+    std::wstring processFileName = GetProcessFileName(processId);
+  Wh_Log(L"process: %s, windowClassName: %s",processFileName.c_str(),windowClassName.c_str());
+    
     enum class DwmTarget {
         SearchHost,ShellExperienceHost,
     };
     DwmTarget target;
     if (_wcsicmp(processFileName.c_str(), L"SearchHost.exe") == 0) {
         target = DwmTarget::SearchHost;
+    } else if (_wcsicmp(processFileName.c_str(), L"ShellExperienceHost.exe") == 0) { 
+        target = DwmTarget::ShellExperienceHost;
     } else {
         return original();
     }
@@ -755,10 +775,7 @@ Wh_Log(L"process: %s, windowClassName: %s",processFileName.c_str(),windowClassNa
     GetMonitorInfo(monitor, &monitorInfo);
     auto monitorName = GetMonitorName(monitor);
     auto iterationTbStates = g_taskbarStates.find(monitorName);
-    if (iterationTbStates == g_taskbarStates.end()) {
-      return original();
-    }
-    TaskbarState& taskbarState = iterationTbStates->second;
+    TaskbarState* taskbarState = iterationTbStates != g_taskbarStates.end() ? &iterationTbStates->second : nullptr;
     RECT targetRect;
     if (!GetWindowRect(hwnd, &targetRect)) {
         return original();
@@ -767,6 +784,9 @@ Wh_Log(L"process: %s, windowClassName: %s",processFileName.c_str(),windowClassNa
     int y = targetRect.top;
     int cx = targetRect.right - targetRect.left;
     int cy = targetRect.bottom - targetRect.top;
+    const bool isNotificationCenter =
+      IsNotificationCenterWindowCandidate(hwnd, processFileName,
+                        windowClassName, x, cx);
     if (target == DwmTarget::SearchHost) {
         int xNew;
         if (g_settings_startbuttonposition.startMenuOnTheLeft) {
@@ -788,6 +808,36 @@ Wh_Log(L"process: %s, windowClassName: %s",processFileName.c_str(),windowClassNa
             return original();
         }
         x = xNew;
+    }
+    else if (target == DwmTarget::ShellExperienceHost) {
+      const bool moveNotificationCenter =
+          Wh_GetIntSetting(L"MoveFlyoutNotificationCenter") != 0;
+      if (!isNotificationCenter || !moveNotificationCenter ||
+        g_unloading) {
+        return original();
+      }
+        int lastRecordedTrayRightMostEdgeForMonitor = taskbarState ? taskbarState->lastRightMostEdgeTray : Wh_GetIntValue((L"lastRightMostEdgeTray_" + monitorName).c_str(), -1);
+        float lastLeftMostEdgeTray = taskbarState ? taskbarState->lastLeftMostEdgeTray : static_cast<float>(Wh_GetIntValue((L"lastLeftMostEdgeTray_" + monitorName).c_str(), -1));
+        float dpiScale = monitorDpiX / 96.0f;
+        float absRootWidth = taskbarState && taskbarState->lastRootWidth > 0.0f
+                                 ? taskbarState->lastRootWidth * dpiScale
+                                 : static_cast<float>(monitorInfo.rcMonitor.right - monitorInfo.rcMonitor.left);
+        if (lastRecordedTrayRightMostEdgeForMonitor < 1 ||
+            (lastLeftMostEdgeTray > 0.0f && (x + (cx / 2.0f)) < (lastLeftMostEdgeTray * dpiScale))) {
+          return original();
+        }
+        g_notificationCenterWnd = hwnd;
+        if (g_notificationCenterOriginalX < 0) {
+          g_notificationCenterOriginalX = x;
+        }
+        const bool alignFlyoutInner = Wh_GetIntSetting(L"AlignFlyoutInner") != 0;
+        x = static_cast<int>(lastRecordedTrayRightMostEdgeForMonitor * dpiScale -
+                             (alignFlyoutInner ? (cx - (12 * dpiScale))
+                                               : (cx / 2.0f)));
+        x = std::max(0, std::min(x, static_cast<int>(absRootWidth - cx)));
+        SetWindowPos(hwnd, nullptr, x, y, cx, cy,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return original();
     }
     SetWindowPos(hwnd, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
     return original();
@@ -1128,7 +1178,8 @@ void Wh_ModAfterInitStartButtonPosition() {
         if (hCoreWnd) {
             Wh_Log(L"Initializing - Found core window");
             RunFromWindowThread(
-                hCoreWnd, [](PVOID) { StartMenuUI::Init(); }, nullptr);
+                hCoreWnd, [](PVOID) {
+  StartMenuUI::Init(); }, nullptr);
         }
     }
 }
@@ -1144,11 +1195,12 @@ void Wh_ModBeforeUninitStartButtonPosition() {
         if (hCoreWnd) {
             Wh_Log(L"Uninitializing - Found core window");
             RunFromWindowThread(
-                hCoreWnd, [](PVOID) { StartMenuUI::Uninit(); }, nullptr);
+                hCoreWnd, [](PVOID) {
+  StartMenuUI::Uninit(); }, nullptr);
         }
     }
 }
-void Wh_ModUninitStartButtonPosition() {if(true)return;
+void Wh_ModUninitStartButtonPosition() {
     if (g_target == Target::Explorer) {
         RestoreMenuPositions();
     }
@@ -1166,7 +1218,8 @@ BOOL Wh_ModSettingsChangedStartButtonPosition() {
         if (hCoreWnd) {
             Wh_Log(L"Applying settings - Found core window");
             RunFromWindowThread(
-                hCoreWnd, [](PVOID) { StartMenuUI::SettingsChanged(); },
+                hCoreWnd, [](PVOID) {
+  StartMenuUI::SettingsChanged(); },
                 nullptr);
         }
     }

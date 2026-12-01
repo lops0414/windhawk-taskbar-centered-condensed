@@ -17,7 +17,6 @@ bool InitializeDebounce() {
   });
   return false;
 }
-
 void CleanupDebounce() {
   g_already_requested_debounce_initializing = false;
   if (debounceTimer) {
@@ -34,14 +33,12 @@ void CleanupDebounce() {
     }
   }
 }
-
 void ApplySettingsDebounced(int delayMs) {
   HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
   if (!hTaskbarWnd) {
     Wh_Log(L"ApplySettingsDebounced aborted: could not find hTaskbarWnd");
     return;
   }
-
   if (!debounceTimer) {
     if (!g_already_requested_debounce_initializing) {
       g_already_requested_debounce_initializing = true;
@@ -50,14 +47,14 @@ void ApplySettingsDebounced(int delayMs) {
     }
     return;
   }
-
   bool lowPriority = false;
   if (delayMs <= 0) {
     lowPriority = true;
     delayMs = 700;
   }
   debounceDelayMs = delayMs;
-  if (!lowPriority) RunFromWindowThread(hTaskbarWnd, [](void* pParam) { debounceTimer.Stop(); }, 0);
+  if (!lowPriority) RunFromWindowThread(hTaskbarWnd, [](void* pParam) {
+  debounceTimer.Stop(); }, 0);
   RunFromWindowThread(
       hTaskbarWnd,
       [](void* pParam) {
@@ -66,5 +63,5 @@ void ApplySettingsDebounced(int delayMs) {
       },
       0);
 }
-
-void ApplySettingsDebounced() { ApplySettingsDebounced(100); }
+void ApplySettingsDebounced() {
+  ApplySettingsDebounced(100); }

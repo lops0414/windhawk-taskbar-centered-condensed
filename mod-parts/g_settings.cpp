@@ -18,6 +18,7 @@ struct {
   bool userDefinedFullWidthTaskbarBackground;
   bool userDefinedIgnoreShowDesktopButton;
   bool userDefinedStyleTrayArea;
+  bool userDefinedWidgetLeftmost = false;
   bool userDefinedTrayAreaDivider;
   unsigned int borderColorR, borderColorG, borderColorB;
   std::vector<std::wstring> userDefinedDividedAppNames;

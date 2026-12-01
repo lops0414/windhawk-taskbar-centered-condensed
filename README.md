@@ -1,13 +1,8 @@
 ![Screenshot](https://github.com/DarkionAvey/windhawk-taskbar-centered-condensed/raw/main/screenshot.png)
-
 # WinDock Windhawk Mod
-
 Transform your Windows 11 taskbar into a smooth, MacOS-style dock — without losing any of the original functionality!
-
 ---
-
 ## 🚀 How to Install (Development Build)
-
 ⚠️ **Note:** Please disable any mods that affect taskbar height or taskbar icons—this mod already includes those
 features.
 1. [Install Windhawk](https://windhawk.net/) if you haven't already.
@@ -20,45 +15,28 @@ features.
 6. Change the mod's settings to fit your preference.
 7. If your explorer.exe is not responding, disable the mod from Windhawk, open task manager, restart explorer.exe, wait
    for the default taskbar to appear, then apply WinDock.
-
 ---
-
 ## 🛠 Source Code
-
 The actual mod code is split into files under [
 `mod-parts/`](https://github.com/DarkionAvey/windhawk-taskbar-centered-condensed/blob/main/mod-parts/), which are later merged together using a Python script.
-
 ❗ **Do not edit `assembled-mod.cpp` manually**, as any changes will be overwritten in the next build cycle. Instead,
 modify the source files in the `mod-parts` directory.
-
 ---
-
 ## 🛣️ To-do
-
 1. Proper unloading
 2. Fix overflowing
-
 ---
-
 ## 🙌 Credits
-
 Huge thanks to these awesome developers who made this mod possible -- your contributions to modding Windows are truly appreciated!:
-
 - [`Michael Maltsev (m417z)`](https://github.com/m417z)
 - [`Valentin Radu (valinet)`](https://github.com/valinet)
-
 ---
-
 ## 🔥 Recommended Mods
-
 - [Smart Auto Hide for Taskbar](https://windhawk.net/mods/taskbar-auto-hide-when-maximized)
 - [Taskbar Auto-Hide Speed/Frame Rate](https://windhawk.net/mods/taskbar-auto-hide-speed)
 - [Show All Tray Icons](https://windhawk.net/mods/taskbar-notification-icons-show-all)
-
 ---
-
 # Options
-
 | Property | Name | Description | Accepted values |
 | --- | --- | --- | --- |
 | `TaskbarHeight` | Taskbar height | Set the height of the taskbar (Default is 74) | Non-negative integer |
@@ -87,6 +65,7 @@ Huge thanks to these awesome developers who made this mod possible -- your contr
 | `StyleTrayArea` | Modify the tray area appearance | When enabled, the options for tray icon size will take effect (Default is off) | Boolean (true/false) |
 | `TrayIconSize` | Tray icon size | Set the width and height of tray icons. Minimum is 15. (Default is 15) | Non-negative integer |
 | `TrayButtonSize` | Tray button size | Set the size (width and height) of tray buttons. Minimum is 20. (Default is 30) | Non-negative integer |
+| `WidgetLeftmost` | Place widget on leftmost side | When enabled, the taskbar widget is moved to the leftmost side instead of its default position | Boolean (true/false) |
 | `MoveFlyoutStartMenu` | Move Start Menu with Taskbar | When enabled, the Start and Search menus are moved to align with taskbar size and location (Default is on). | Boolean (true/false) |
 | `MoveFlyoutControlCenter` | Move Control Center with Taskbar | When enabled, the Control Center is moved to align with taskbar size and location (Default is on). | Boolean (true/false) |
 | `MoveFlyoutNotificationCenter` | Move Notification Center with Taskbar | When enabled, the Notification Center is moved to align with taskbar size and location (Default is on). | Boolean (true/false) |
