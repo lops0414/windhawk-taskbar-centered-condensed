@@ -10,8 +10,8 @@
 
 | 路径 | 角色 | 能手改吗 | 唯一正确入口 |
 | --- | --- | --- | --- |
-| `assembled-mod-used.cpp` | **冻结参考**：正在使用的 mod 产物 | ❌ 绝对禁止 | — |
-| `assembled-mod-used-clean.cpp` | 参考的清理版（去掉 `Wh_Log(L".");`），验收与 patch 基准 | ❌ | `python tools/clean_dotlogs.py assembled-mod-used.cpp assembled-mod-used-clean.cpp` |
+| `assembled-mod-used.cpp` | **冻结参考**：正在使用的 mod 产物，**已从工作树移除**，只存在于 git 历史 | ❌ | `python tools/restore_reference.py 9589213 assembled-mod-used.cpp`（见 §1.1） |
+| `assembled-mod-used-clean.cpp` | 参考的清理版（去掉 `Wh_Log(L".");`），验收与 patch 基准，**已从工作树移除** | ❌ | 先取原始参考：`python tools/restore_reference.py 9589213 assembled-mod-used.cpp`，再 `python tools/clean_dotlogs.py tmp/assembled-mod-used.cpp tmp/assembled-mod-used-clean.cpp` |
 | `dependencies/patches/*.wh.cpp.patch` | **唯一真源**：相对 pinned 上游的语义差异 | ✅（优先用工具重建） | `python tools/make_patch.py --write` |
 | `dependencies/main.py` | 依赖 mod 生成器：下载 pin → 通用改名 → 注入 parts → 装配期同款符号替换 → 保存 → `git apply` patch | ✅ 谨慎 | 见 §5 recipes |
 | `dependencies/modified-dependencies/*.wh.cpp` | 生成产物（= 上游 + 本仓差异） | ❌ 直接改只是"意图草稿"，必须立刻重建 patch | recipe B |
@@ -33,13 +33,29 @@ assemble-mod.py:       header(README + mod-settings) + 两个依赖 mod + 6 个 
                        → 两处全局字面替换 → assembled-mod.cpp
 ```
 
+### 1.1 参考快照（不在工作树里）
+
+两个参考产物已经从工作树移除，需要时必须从 git 历史取，**不要把它们拷回仓库根目录提交**：
+
+```bash
+# 推荐：按字节写出（PowerShell 的 > 重定向会写成 UTF-16，见 §6）
+python tools/restore_reference.py 9589213 assembled-mod-used.cpp            # -> tmp/assembled-mod-used.cpp
+python tools/restore_reference.py 9589213 assembled-mod-used-clean.cpp      # -> tmp/assembled-mod-used-clean.cpp
+python tools/restore_reference.py 9589213 assembled-mod-used.cpp --out tmp/ref.cpp   # 指定输出
+
+# 等价的原生写法（注意编码）
+git show 9589213:assembled-mod-used-clean.cpp
+```
+
+`9589213` 是"参考产物最后存在的提交"（`docs: add AGENTS.md maintenance rules`）。历史不可变，这个哈希长期有效；`tmp/` 已在 `.gitignore` 里，取出来放那儿即可。
+
 ---
 
 ## 2. 铁律
 
 - **R1 上游不得直改**：凡是"拉取来的内容"（`download()` 的结果），一律不许直接改；一切上游差异必须落在 `dependencies/patches/*.wh.cpp.patch`。
-- **R2 产物不得手改**：`assembled-mod.cpp`、两个 `.wh.cpp`、`mod-build-version.txt`、`README.md` 的 Options 段、`assembled-mod-used-clean.cpp` 都是产物。改了立刻重生成，不许让手改停留在产物里。
-- **R3 参考冻结**：`assembled-mod-used.cpp` 不许改，也不许被任何脚本当成构建依赖或默认路径。脚本只能引用 `-clean` 版，或由命令行传参（`clean_dotlogs.py <input> <output>` 就是这种设计）。
+- **R2 产物不得手改**：`assembled-mod.cpp`、两个 `.wh.cpp`、`mod-build-version.txt`、`README.md` 的 Options 段，以及从历史取出的参考副本都是产物。改了立刻重生成，不许让手改停留在产物里。
+- **R3 参考只在历史里**：`assembled-mod-used.cpp` / `assembled-mod-used-clean.cpp` 已从工作树移除，仅存在于提交 `9589213`（见 §1.1）。不许把它们拷回仓库根目录并提交；不许任何脚本把它们当默认路径——所有工具必须显式传参，取用一律走 `tools/restore_reference.py`。`assembled-mod-used.cpp` 本身永久冻结、永不修改。
 - **R4 patch 只装语义改动**：格式、注释、空行、缩进、占位日志一律不进 patch。`tools/make_patch.py` 用 clang token 流过滤，禁止手工往 patch 里塞这类行。
 - **R5 禁止新增正则屎山**：见 §3。
 - **R6 命中次数必须断言**：所有 `re.sub` 改代码的地方用 `re.subn` 并检查 `count == 1`，否则抛异常。禁止静默跳过。
@@ -76,7 +92,7 @@ python tools/patch_to_regex.py dependencies/patches/<x>.wh.cpp.patch --out tmp/r
 ## 4. 验收链（缺一不算完成）
 
 1. `python assemble-mod.py` 成功，无异常；
-2. `python tools/check_ast.py assembled-mod.cpp assembled-mod-used.cpp` → **EQUIVALENT**（若本次改动本来就改行为，见 recipe D）。注意：只要仓库当前的产物里已经含行为改动（例如并行预加载），这条相对"在用 mod"就会报 `DIFFERENT`，此时改用 recipe D 的 token diff 证明差异仍只有那几处，并把结论写进 commit message；
+2. 先取参考（§1.1），再 `python tools/check_ast.py assembled-mod.cpp tmp/assembled-mod-used.cpp` → **EQUIVALENT**（若本次改动本来就改行为，见 recipe D）。注意：只要仓库当前的产物里已经含行为改动（例如并行预加载），这条相对"在用 mod"就会报 `DIFFERENT`，此时改用 recipe D 的 token diff 证明差异仍只有那几处，并把结论写进 commit message；
 3. **幂等**：再跑一次 `python assemble-mod.py`，`git status` 不出现新的产物改动；
 4. `git status` 里不能出现"改了 `.wh.cpp` 却没重建 patch"；
 5. `python tools/check_assembled.py` 只是文本诊断，**不是**验收标准；
@@ -91,7 +107,9 @@ python tools/patch_to_regex.py dependencies/patches/<x>.wh.cpp.patch --out tmp/r
 ```bash
 # 编辑 mod-parts/...
 python assemble-mod.py
-python tools/check_ast.py assembled-mod.cpp assembled-mod-used.cpp
+# 参考不在工作树里，先取一次（§1.1），之后复用 tmp/ 里的副本
+python tools/restore_reference.py 9589213 assembled-mod-used.cpp
+python tools/check_ast.py assembled-mod.cpp tmp/assembled-mod-used.cpp
 ```
 
 **B. 改两个依赖 mod（patch 管理）**
@@ -103,7 +121,7 @@ python tools/check_ast.py assembled-mod.cpp assembled-mod-used.cpp
 python tools/make_patch.py --write
 # 3) 重生成 + 验收
 python assemble-mod.py
-python tools/check_ast.py assembled-mod.cpp assembled-mod-used.cpp
+python tools/check_ast.py assembled-mod.cpp tmp/assembled-mod-used.cpp
 ```
 
 不要跳过第 2 步：`.wh.cpp` 是产物，patch 才是真源，忘了重建就会在下次生成时丢掉你的改动（`make_patch.py` 默认以当前文件为准，就是为了避免"悄悄丢弃"）。
@@ -112,11 +130,13 @@ python tools/check_ast.py assembled-mod.cpp assembled-mod-used.cpp
 
 ```bash
 # 1) 改 dependencies/main.py 的 build_mods() 里的 hash_sha
-# 2) 以在用 mod 为基准，整体重建两个 patch
-python tools/make_patch.py --reference assembled-mod-used-clean.cpp --write
+# 2) 取参考并整体重建两个 patch
+python tools/restore_reference.py 9589213 assembled-mod-used.cpp
+python tools/clean_dotlogs.py tmp/assembled-mod-used.cpp tmp/assembled-mod-used-clean.cpp
+python tools/make_patch.py --reference tmp/assembled-mod-used-clean.cpp --write
 # 3) 重生成 + 语义验收（此时输出应当重新等价于在用 mod）
 python assemble-mod.py
-python tools/check_ast.py assembled-mod.cpp assembled-mod-used-clean.cpp
+python tools/check_ast.py assembled-mod.cpp tmp/assembled-mod-used-clean.cpp
 # 4) 人工 review patch 的语义增量
 git diff dependencies/patches
 ```
@@ -133,8 +153,12 @@ git diff dependencies/patches
 **E. 重建 clean 参考 / 拼接段**
 
 ```bash
-python tools/clean_dotlogs.py assembled-mod-used.cpp assembled-mod-used-clean.cpp
-python tools/align_parts.py --write   # 会整段覆盖 6 个 mod-parts，只在明确要重新对齐时用
+# 从历史取原始参考，再清理成比对基准（两条产物都落 tmp/）
+python tools/restore_reference.py 9589213 assembled-mod-used.cpp
+python tools/clean_dotlogs.py tmp/assembled-mod-used.cpp tmp/assembled-mod-used-clean.cpp
+
+# 只在明确要重新对齐 6 个拼接段时用，会整段覆盖 mod-parts
+python tools/align_parts.py --write tmp/assembled-mod-used-clean.cpp
 ```
 
 ---
@@ -147,6 +171,7 @@ python tools/align_parts.py --write   # 会整段覆盖 6 个 mod-parts，只在
 - **`check_assembled.py`**：只报文本差异，`TEXT-DIFFERS` 是正常现象。
 - **并行预加载**：`PreloadModulesInParallel()` 在 `Wh_ModInit` 里用 `std::thread` + `LoadLibraryExW`。若出现启动卡死（理论上只在调用线程持加载器锁时发生），第一件事是去掉这个调用恢复串行。
 - **占位日志**：`Wh_Log(L".");` 是刻意移除的调试杂音；不要把它们加回生成器。
+- **取参考产物**：只用 `python tools/restore_reference.py <commit> <path> [--out <file>]`；它按字节写文件，能避开 PowerShell 的 UTF-16 坑。参考产物不要拷回仓库根目录提交。
 - **clang 不在 PATH**：`check_ast.py` 依次从 `--clang <path>`、`$CLANG`、PATH、常规定位（`~/opt/llvm/bin/clang.exe`、`C:\Program Files\LLVM\bin\clang.exe` 等）查找 clang；全找不到时**直接 exit 2 报错**，不会静默降级。要临时用弱校验才加 `--text-only`。
 - **把上一版产物存成 UTF-8 文件**：`git show HEAD:assembled-mod.cpp > tmp/x.cpp` 在 PowerShell 下会写成 UTF-16，必须用 Python 或 `[System.IO.File]::WriteAllBytes`。
 
