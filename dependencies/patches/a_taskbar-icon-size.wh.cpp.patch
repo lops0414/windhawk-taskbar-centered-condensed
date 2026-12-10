@@ -1,7 +1,7 @@
 diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp
 --- a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp
 +++ b/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp
-@@ -1810,12 +1424,22 @@
+@@ -1810,12 +1810,22 @@
  }
  
  void LoadSettingsTBIconSize() {
