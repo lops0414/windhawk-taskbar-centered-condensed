@@ -14,7 +14,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  #include <windhawk_utils.h>
  
  #include <atomic>
-@@ -36,8 +36,7 @@
+@@ -36,8 +42,7 @@
  
  struct {
      bool startMenuOnTheLeft;
@@ -24,7 +24,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  enum class Target {
      Explorer,
      StartMenuExperienceHost,
-@@ -46,145 +43,20 @@
+@@ -46,145 +51,20 @@
  Target g_target;
  
  std::atomic<bool> g_taskbarViewDllLoadedStartButtonPosition;
@@ -176,7 +176,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  void* CTaskBand_ITaskListWndSite_vftable;
  
  void* CSecondaryTaskBand_ITaskListWndSite_vftable;
-@@ -365,15 +196,30 @@
+@@ -365,15 +245,30 @@
              }
  
              if (!xamlRoot) {
@@ -213,7 +213,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
              return TRUE;
          },
          0);
-@@ -387,7 +232,7 @@
+@@ -387,7 +282,7 @@
  using IUIElement_Arrange_t =
      HRESULT(WINAPI*)(void* pThis, winrt::Windows::Foundation::Rect rect);
  IUIElement_Arrange_t IUIElement_Arrange_Original;
@@ -222,7 +222,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
                                         winrt::Windows::Foundation::Rect rect) {
      
  
-@@ -465,11 +292,9 @@
+@@ -465,11 +360,9 @@
  
                  if (minX < width) {
                      Thickness margin = element.Margin();
@@ -234,7 +234,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
                      element.Margin(margin);
                  }
              });
-@@ -501,8 +320,7 @@
+@@ -501,8 +394,7 @@
  
          void** vtable = *(void***)winrt::get_abi(element);
          auto arrange = (IUIElement_Arrange_t)vtable[92];
@@ -244,7 +244,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
                                         &IUIElement_Arrange_Original);
          Wh_ApplyHookOperations();
          return true;
-@@ -520,10 +333,8 @@
+@@ -520,10 +412,8 @@
  
  using ExperienceToggleButton_UpdateButtonPadding_t = void(WINAPI*)(void* pThis);
  ExperienceToggleButton_UpdateButtonPadding_t
@@ -257,7 +257,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      ExperienceToggleButton_UpdateButtonPadding_Original(pThis);
  
      if (g_unloading) {
-@@ -573,11 +367,7 @@
+@@ -573,11 +463,7 @@
  
  using AugmentedEntryPointButton_UpdateButtonPadding_t =
      void(WINAPI*)(void* pThis);
@@ -270,7 +270,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      AugmentedEntryPointButton_UpdateButtonPadding_Original(pThis);
  
      if (g_unloading) {
-@@ -915,28 +672,18 @@
+@@ -915,28 +801,18 @@
          },
          {
              {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::ExperienceToggleButton::UpdateButtonPadding(void))"},
@@ -302,7 +302,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  void HandleLoadedModuleIfTaskbarView(HMODULE module, LPCWSTR lpLibFileName) {
      if (!g_taskbarViewDllLoadedStartButtonPosition && GetTaskbarViewModuleHandle() == module &&
          !g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) {
-@@ -949,8 +693,7 @@
+@@ -949,8 +825,7 @@
  }
  
  using LoadLibraryExW_t = decltype(&LoadLibraryExW);
@@ -312,7 +312,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
                                     HANDLE hFile,
                                     DWORD dwFlags) {
      HMODULE module = LoadLibraryExW_Original(lpLibFileName, hFile, dwFlags);
-@@ -986,7 +722,12 @@
+@@ -986,7 +861,12 @@
      processFileNameUpper++;
      return processFileNameUpper;
  }
@@ -326,7 +326,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  using DwmSetWindowAttribute_t = decltype(&DwmSetWindowAttribute);
  DwmSetWindowAttribute_t DwmSetWindowAttribute_Original;
  HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
-@@ -1013,16 +750,19 @@
+@@ -1013,16 +893,19 @@
      if (!hwnd || !GetWindowThreadProcessId(hwnd, &processId)) {
          return original();
      }
@@ -349,7 +349,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      } else {
          return original();
      }
-@@ -1037,7 +773,9 @@
+@@ -1037,7 +920,9 @@
          .cbSize = sizeof(MONITORINFO),
      };
      GetMonitorInfo(monitor, &monitorInfo);
@@ -360,7 +360,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      RECT targetRect;
      if (!GetWindowRect(hwnd, &targetRect)) {
          return original();
-@@ -1047,7 +784,9 @@
+@@ -1047,7 +932,9 @@
      int y = targetRect.top;
      int cx = targetRect.right - targetRect.left;
      int cy = targetRect.bottom - targetRect.top;
@@ -371,7 +371,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      if (target == DwmTarget::SearchHost) {
          // Only change x.
          int xNew;
-@@ -1077,7 +809,36 @@
+@@ -1077,7 +964,36 @@
  
          x = xNew;
      }
@@ -409,7 +409,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      SetWindowPos(hwnd, nullptr, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
  
      return original();
-@@ -1389,7 +1086,8 @@
+@@ -1389,7 +1305,8 @@
  }
  
  void LoadSettingsStartButtonPosition() {
@@ -419,7 +419,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  }
  
  BOOL Wh_ModInitStartButtonPosition() {
-@@ -1454,7 +1140,7 @@
+@@ -1454,7 +1371,7 @@
              (decltype(&LoadLibraryExW))GetProcAddress(kernelBaseModule,
                                                        "LoadLibraryExW");
          WindhawkUtils::SetFunctionHook(pKernelBaseLoadLibraryExW,
@@ -428,7 +428,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
                                         &LoadLibraryExW_Original);
      }
  
-@@ -1531,10 +1205,7 @@
+@@ -1531,10 +1448,7 @@
          RestoreMenuPositions();
      }
  }

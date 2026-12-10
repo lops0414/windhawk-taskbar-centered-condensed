@@ -24,6 +24,12 @@ assembled-mod-used.cpp 编译结果等效（不要求逐字节相同）。用 cl
 两边 token 数 30728、完全一致，因此可直接无缝替换。文本行数不同（5957 vs 5890）
 只是因为未改动区域保留了上游的换行、缩进和注释。
 
+验收记录：
+- 2026-12-02：assembled-mod.cpp（sha256 50FB8DE5…B0D5，5957 行，@version 1.4.251）
+  在 Windhawk 中「编译Mod」无报错、成功加载运行；编辑器显示 Ln 5957 与生成版一致，
+  确认验证的是新产物而非旧的 assembled-mod-used.cpp（5890 行）。
+- 回滚方式：把 assembled-mod-used.cpp 全文粘回 Windhawk 重新编译即可。
+
 工具（tools/）：
 - check_ast.py [generated] [reference]：主验收。先尝试 clang 真 AST dump，本仓库缺
   Windhawk/C++/WinRT 头时自动降级为 clang -cc1 -dump-raw-tokens 的 token 流比对；
@@ -53,3 +59,15 @@ patch 规模（只装真实代码改动）：
   生成（由 inject_parts 注入），共享代码仍只有一份源文件。
 - 改依赖 mod：直接改 dependencies/modified-dependencies/*.wh.cpp，再跑
   python tools/make_patch.py --write；改完用 python tools/check_ast.py 验收。
+
+功能改动记录（在共享 part 里，不走 .patch）：
+- 2026-12-02：任务栏相关模块改为并行预加载。mod-parts/win-dock-mod.cpp 在
+  Wh_ModInit 开头调用 PreloadModulesInParallel()（仅 explorer 模式），用 std::thread
+  同时 LoadLibraryExW user32.dll / taskbar.dll(LOAD_LIBRARY_SEARCH_SYSTEM32) /
+  dwmapi.dll，使后续各 mod init 里的 LoadLibraryEx 变成引用计数 +1，不再串行走加载器。
+  线程创建失败时回退为同行内联加载；日志输出 "Preloaded x/3 modules in N ms"。
+- 该改动落在 mod-parts（纯拼接段），两个依赖 mod 未变，因此 dependencies/patches/*
+  不变；生成产物 6014 行、token 31015，相对上一版只有两处插入（helper + 调用），
+  其余 token 流不动（+287 tokens）。
+- 2026-12-02 的 Windhawk 编译/运行验证对应的是上一版（50FB8DE5…B0D5）；并行预加载这版
+  还需要重新粘进 Windhawk 编译验证。
