@@ -7,16 +7,25 @@ keep the upstream formatting in unchanged regions, which is what keeps the patch
 limited to the real changes.
 
 The "before" state is rendered with exactly the code path the generator uses
-(download -> generic renames -> injected mod-parts), the "after" state is the
-reference mod (the one that is actually in use) sliced out of the assembled
-reference file.
+(download -> generic renames -> injected mod-parts -> assembler substitutions),
+so a patch is always expressed against the bytes the generator actually writes.
+
+Two ways to say what the "after" state should be:
+
+* default - the current ``dependencies/modified-dependencies/*.wh.cpp`` files.
+  Use this after editing a generated mod by hand: the edit becomes the patch
+  instead of being silently thrown away by the next generator run.
+* ``--reference <clean-target.cpp>`` - the mod that is actually in use, sliced
+  out of the assembled reference.  Use this after changing the upstream pin or
+  when re-deriving everything from scratch.
 
 Every run self-checks: the hunks it wants to write must be applicable to the
 "before" file with ``git apply --check`` and must reproduce a token-identical
 file.
 
 Usage:
-    python tools/make_patch.py [--write] [--reference <clean-target.cpp>]
+    python tools/make_patch.py [--write]
+    python tools/make_patch.py [--write] --reference assembled-mod-used-clean.cpp
 """
 
 import difflib
@@ -48,6 +57,17 @@ def read_text(path):
 def before_content(mod):
     """The file content the generator produces before the patch is applied."""
     return mod.render_before_patch()
+
+
+def current_relative(mod):
+    """Repository-relative path of the generated file for this mod."""
+    relative = os.path.join(
+        MODIFIED_DIR, f'{mod.injection_order}_{mod.url.split("/")[-1]}')
+    return relative.replace('\\', '/')
+
+
+def current_path(mod):
+    return os.path.join(REPO_ROOT, current_relative(mod).replace('/', os.sep))
 
 
 def locate(lines, probes, cursor):
@@ -193,25 +213,39 @@ def verify_patch(before_text, patch_text, relative, expected_after):
 
 def main(argv):
     write = '--write' in argv
+    use_reference = '--reference' in argv
     reference_path = DEFAULT_REFERENCE
     for index, arg in enumerate(argv):
         if arg == '--reference' and index + 1 < len(argv):
             reference_path = argv[index + 1]
     if not os.path.isabs(reference_path):
         reference_path = os.path.normpath(os.path.join(REPO_ROOT, reference_path))
-    if not os.path.exists(reference_path):
+    if use_reference and not os.path.exists(reference_path):
         print(f'error: missing reference: {reference_path}', file=sys.stderr)
         return 2
 
     mods = dep_main.build_mods()
-    sections = reference_sections(mods, reference_path)
+    if use_reference:
+        # Re-derive everything from the mod that is actually in use, ignoring any
+        # scratch edit left in the generated files.
+        sections = reference_sections(mods, reference_path)
+        print(f'source of truth: {os.path.basename(reference_path)}')
+    else:
+        # Default: treat the current generated files as the intended result, so a
+        # hand edit is captured instead of being silently thrown away.
+        sections = []
+        for mod in mods:
+            path = current_path(mod)
+            if not os.path.exists(path):
+                print(f'error: missing generated mod: {path}', file=sys.stderr)
+                return 2
+            sections.append(read_text(path))
+        print('source of truth: current dependencies/modified-dependencies/*.wh.cpp')
     os.makedirs(PATCH_DIR, exist_ok=True)
     failures = []
 
     for mod, section in zip(mods, sections):
-        relative = os.path.join(
-            MODIFIED_DIR, f'{mod.injection_order}_{mod.url.split("/")[-1]}')
-        relative = relative.replace('\\', '/')
+        relative = current_relative(mod)
         before_text = before_content(mod)
         before_lines = before_text.split('\n')
         after_lines = section.split('\n')
