@@ -25,7 +25,7 @@ file.
 
 Usage:
     python tools/make_patch.py [--write]
-    python tools/make_patch.py [--write] --reference assembled-mod-used-clean.cpp
+    python tools/make_patch.py [--write] --reference <clean-reference.cpp>
 """
 
 import difflib
@@ -39,7 +39,6 @@ import tempfile
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PATCH_DIR = os.path.join(REPO_ROOT, 'dependencies', 'patches')
 MODIFIED_DIR = os.path.join('dependencies', 'modified-dependencies')
-DEFAULT_REFERENCE = 'assembled-mod-used-clean.cpp'
 CONTEXT = 3
 
 sys.path.insert(0, REPO_ROOT)
@@ -214,15 +213,24 @@ def verify_patch(before_text, patch_text, relative, expected_after):
 def main(argv):
     write = '--write' in argv
     use_reference = '--reference' in argv
-    reference_path = DEFAULT_REFERENCE
+    reference_path = None
     for index, arg in enumerate(argv):
         if arg == '--reference' and index + 1 < len(argv):
             reference_path = argv[index + 1]
-    if not os.path.isabs(reference_path):
-        reference_path = os.path.normpath(os.path.join(REPO_ROOT, reference_path))
-    if use_reference and not os.path.exists(reference_path):
-        print(f'error: missing reference: {reference_path}', file=sys.stderr)
-        return 2
+        elif arg.startswith('--reference='):
+            reference_path = arg.split('=', 1)[1]
+    if use_reference:
+        if not reference_path:
+            print('error: --reference needs a path, e.g. '
+                  'python tools/restore_reference.py 9589213 '
+                  'assembled-mod-used-clean.cpp --out tmp/reference.cpp',
+                  file=sys.stderr)
+            return 2
+        if not os.path.isabs(reference_path):
+            reference_path = os.path.normpath(os.path.join(REPO_ROOT, reference_path))
+        if not os.path.exists(reference_path):
+            print(f'error: missing reference: {reference_path}', file=sys.stderr)
+            return 2
 
     mods = dep_main.build_mods()
     if use_reference:

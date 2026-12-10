@@ -16,8 +16,13 @@ import hashlib
 import os
 import sys
 
+MISSING_REFERENCE_HINT = (
+    'reference file is not given, and this repository no longer keeps it in the '
+    'working tree; materialise it first, e.g.\n'
+    '       python tools/restore_reference.py 9589213 assembled-mod-used-clean.cpp '
+    '--out tmp/reference.cpp')
+
 DEFAULT_GENERATED = os.path.join('assembled-mod.cpp')
-DEFAULT_TARGET = os.path.join('assembled-mod-used-clean.cpp')
 
 # Order in which assemble-mod.py concatenates its sections.  Used only to label
 # diff hunks with the source file that owns them.
@@ -114,7 +119,11 @@ def classify(hunks, target, generated, bounds):
 def main(argv):
     args = [arg for arg in argv[1:] if not arg.startswith('-')]
     generated_path = args[0] if args else DEFAULT_GENERATED
-    target_path = args[1] if len(args) > 1 else DEFAULT_TARGET
+    target_path = args[1] if len(args) > 1 else None
+    if target_path is None:
+        print('error: ' + MISSING_REFERENCE_HINT,
+              file=sys.stderr)
+        return 2
     for path in (generated_path, target_path):
         if not os.path.exists(path):
             print(f'error: missing file: {path}', file=sys.stderr)

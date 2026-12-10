@@ -22,7 +22,7 @@ few conventional install locations (LLVM under the user profile or Program
 Files).  When no clang is found the tool fails instead of silently degrading.
 
 Usage:
-    python tools/check_ast.py [generated.cpp] [reference.cpp]
+    python tools/check_ast.py <generated.cpp> <reference.cpp>
         [--clang <path>] [--text-only]
 Exit code 0 means equivalent, 1 means different, 2 means a usage/IO/tool problem.
 """
@@ -37,8 +37,13 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cxx_tokens import strip_placeholder_logs, token_squash  # noqa: E402
 
+MISSING_REFERENCE_HINT = (
+    'reference file is not given, and this repository no longer keeps it in the '
+    'working tree; materialise it first, e.g.\n'
+    '       python tools/restore_reference.py 9589213 assembled-mod-used-clean.cpp '
+    '--out tmp/reference.cpp')
+
 DEFAULT_GENERATED = 'assembled-mod.cpp'
-DEFAULT_REFERENCE = 'assembled-mod-used-clean.cpp'
 
 TOKEN_LINE = re.compile(r"^(?P<kind>\S+)\s+'(?P<text>.*)'\s+Loc=<")
 
@@ -154,7 +159,11 @@ def parse_args(argv):
 def main(argv):
     args, explicit_clang, text_only = parse_args(argv)
     generated_path = args[0] if args else DEFAULT_GENERATED
-    reference_path = args[1] if len(args) > 1 else DEFAULT_REFERENCE
+    reference_path = args[1] if len(args) > 1 else None
+    if reference_path is None:
+        print('error: ' + MISSING_REFERENCE_HINT,
+              file=sys.stderr)
+        return 2
 
     for path in (generated_path, reference_path):
         if not os.path.exists(path):

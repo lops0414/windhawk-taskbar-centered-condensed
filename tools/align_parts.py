@@ -17,15 +17,20 @@ Safety:
   * dry run by default - pass ``--write`` to actually rewrite the part files.
 
 Usage:
-    python tools/align_parts.py [--write] [target.cpp]
+    python tools/align_parts.py [--write] <clean-reference.cpp>
 """
 
 import os
 import sys
 
-DEFAULT_TARGET = 'assembled-mod-used-clean.cpp'
 
 # (part path, needs SetFunctionHook -> Wh_SetFunctionHookT reverse mapping)
+MISSING_REFERENCE_HINT = (
+    'reference file is not given, and this repository no longer keeps it in the '
+    'working tree; materialise it first, e.g.\n'
+    '       python tools/restore_reference.py 9589213 assembled-mod-used-clean.cpp '
+    '--out tmp/reference.cpp')
+
 PARTS = [
     ('mod-parts/ascii-art-and-imports.cpp', False),
     ('mod-parts/utils-style-xml.cpp', False),
@@ -79,7 +84,11 @@ def reverse_map(slice_text, enabled):
 def main(argv):
     write = '--write' in argv
     positional = [arg for arg in argv[1:] if not arg.startswith('-')]
-    target_path = positional[0] if positional else DEFAULT_TARGET
+    if not positional:
+        print('error: ' + MISSING_REFERENCE_HINT,
+              file=sys.stderr)
+        return 2
+    target_path = positional[0]
     if not os.path.exists(target_path):
         print(f'error: missing target: {target_path}', file=sys.stderr)
         return 2
