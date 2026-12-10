@@ -1,3 +1,5 @@
+> 维护守则见 `AGENTS.md`：文件角色地图、铁律 R1–R10、验收链、标准操作 recipe。**动手前先读它。**
+
 描述：
 assembled-mod.cpp是由运行assemble-mod.py得到，a_taskbar-icon-size.wh.cpp和b_taskbar-start-button-position.wh.cpp是由
 运行main.py得到
