@@ -40,6 +40,10 @@ struct TaskbarState {
   float nativeTrayTranslationY{0};
   float nativeTrayTranslationZ{0};
   bool trayNativeCaptured{false};
+  bool trayNativeCandidatePending{false};
+  float trayNativeCandidateX{0.0f};
+  float trayNativeCandidateY{0.0f};
+  float trayNativeCandidateZ{0.0f};
   float appliedTrayTranslationX{0};
   // The inset the tray's paint surface omits relative to its layout (positive dip), carried on the
   // grid's RenderTransform Y.

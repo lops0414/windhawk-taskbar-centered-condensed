@@ -1,3 +1,4 @@
+void AppendTextTrace(PCWSTR text);
 std::atomic<bool> g_scheduled_low_priority_update = false;
 int debounceDelayMs = 300;
 winrt::event_token debounceToken{};
@@ -19,18 +20,46 @@ bool InitializeDebounce() {
 }
 void CleanupDebounce() {
   g_already_requested_debounce_initializing = false;
-  if (debounceTimer) {
-    if (auto debounceHwnd = FindCurrentProcessTaskbarWnd()) {
-      RunFromWindowThread(
-          debounceHwnd,
-          [](void* pParam) {
-            g_scheduled_low_priority_update = false;
-            debounceTimer.Stop();
-            debounceTimer.Tick(debounceToken);
-            debounceTimer = nullptr;
-          },
-          0);
+  if (!debounceTimer) return;
+  auto clearOnUiThread = []() noexcept {
+    g_scheduled_low_priority_update = false;
+    if (debounceTimer) {
+      try {
+        debounceTimer.Stop();
+      } catch (...) {
+        AppendTextTrace(L"unload-clean: debounce timer.Stop exception no-throw continue");
+      }
+      try {
+        if (debounceToken) debounceTimer.Tick(debounceToken);
+      } catch (...) {
+        AppendTextTrace(L"unload-clean: debounce Tick detach exception no-throw continue");
+      }
     }
+    debounceToken = {};
+    debounceTimer = nullptr;
+  };
+  try {
+    if (auto debounceHwnd = FindCurrentProcessTaskbarWnd()) {
+      RunFromWindowThread(debounceHwnd, [](void*) {
+        g_scheduled_low_priority_update = false;
+        if (debounceTimer) {
+          try { debounceTimer.Stop(); } catch (...) {
+            AppendTextTrace(L"unload-clean: debounce timer.Stop exception no-throw continue");
+          }
+          try { if (debounceToken) debounceTimer.Tick(debounceToken); } catch (...) {
+            AppendTextTrace(L"unload-clean: debounce Tick detach exception no-throw continue");
+          }
+        }
+        debounceToken = {};
+        debounceTimer = nullptr;
+      }, nullptr);
+    }
+  } catch (...) {
+    AppendTextTrace(L"unload-clean: debounce cleanup exception no-throw continue");
+  }
+  if (debounceTimer) {
+    AppendTextTrace(L"unload-clean: debounce timer still live after UI pass; clearing defensively");
+    clearOnUiThread();
   }
 }
 void ApplySettingsDebounced(int delayMs) {

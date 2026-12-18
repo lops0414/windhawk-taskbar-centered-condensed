@@ -323,6 +323,10 @@ struct TaskbarState {
   float nativeTrayTranslationY{0};
   float nativeTrayTranslationZ{0};
   bool trayNativeCaptured{false};
+  bool trayNativeCandidatePending{false};
+  float trayNativeCandidateX{0.0f};
+  float trayNativeCandidateY{0.0f};
+  float trayNativeCandidateZ{0.0f};
   float appliedTrayTranslationX{0};
   // The inset the tray's paint surface omits relative to its layout (positive dip), carried on the
   // grid's RenderTransform Y.
@@ -6931,6 +6935,7 @@ bool RegexMatchInsensitive(const std::wstring& haystack, const std::wstring& pat
 }
 //------- end: mod-parts/utils-string.cpp -------
 //------- source: mod-parts/utils-debouncer.cpp | upstream: no (hand-written in this repository) -------
+void AppendTextTrace(PCWSTR text);
 std::atomic<bool> g_scheduled_low_priority_update = false;
 int debounceDelayMs = 300;
 winrt::event_token debounceToken{};
@@ -6952,18 +6957,46 @@ bool InitializeDebounce() {
 }
 void CleanupDebounce() {
   g_already_requested_debounce_initializing = false;
-  if (debounceTimer) {
-    if (auto debounceHwnd = FindCurrentProcessTaskbarWnd()) {
-      RunFromWindowThread(
-          debounceHwnd,
-          [](void* pParam) {
-            g_scheduled_low_priority_update = false;
-            debounceTimer.Stop();
-            debounceTimer.Tick(debounceToken);
-            debounceTimer = nullptr;
-          },
-          0);
+  if (!debounceTimer) return;
+  auto clearOnUiThread = []() noexcept {
+    g_scheduled_low_priority_update = false;
+    if (debounceTimer) {
+      try {
+        debounceTimer.Stop();
+      } catch (...) {
+        AppendTextTrace(L"unload-clean: debounce timer.Stop exception no-throw continue");
+      }
+      try {
+        if (debounceToken) debounceTimer.Tick(debounceToken);
+      } catch (...) {
+        AppendTextTrace(L"unload-clean: debounce Tick detach exception no-throw continue");
+      }
     }
+    debounceToken = {};
+    debounceTimer = nullptr;
+  };
+  try {
+    if (auto debounceHwnd = FindCurrentProcessTaskbarWnd()) {
+      RunFromWindowThread(debounceHwnd, [](void*) {
+        g_scheduled_low_priority_update = false;
+        if (debounceTimer) {
+          try { debounceTimer.Stop(); } catch (...) {
+            AppendTextTrace(L"unload-clean: debounce timer.Stop exception no-throw continue");
+          }
+          try { if (debounceToken) debounceTimer.Tick(debounceToken); } catch (...) {
+            AppendTextTrace(L"unload-clean: debounce Tick detach exception no-throw continue");
+          }
+        }
+        debounceToken = {};
+        debounceTimer = nullptr;
+      }, nullptr);
+    }
+  } catch (...) {
+    AppendTextTrace(L"unload-clean: debounce cleanup exception no-throw continue");
+  }
+  if (debounceTimer) {
+    AppendTextTrace(L"unload-clean: debounce timer still live after UI pass; clearing defensively");
+    clearOnUiThread();
   }
 }
 void ApplySettingsDebounced(int delayMs) {
@@ -7499,39 +7532,83 @@ bool ApplyTrayHostTranslation(TaskbarState& state, FrameworkElement const& host,
   if (!host) return false;
   if (state.translatedTrayHost.get() != host) {
     // Put a previous host back before adopting a new one, then remember the shell's own value ONCE.
-    // Re-capturing it from a host that already carries this mod's translation doubled it (92 instead
-    // of 46 on the reference shell) and pushed the tray's input rectangles ~46 dip right of the
-    // painted icons: input = layout + repeaterOffset + Translation + RenderTransform.
+    // Only the self-applied X component is restored; Y/Z stay whatever the live carrier holds.
     if (auto previous = state.translatedTrayHost.get()) {
-      auto previousValue = previous.Translation();
-      if (previousValue.x == state.appliedTrayTranslationX) {
-        previousValue.x = state.nativeTrayTranslationX;
-        previousValue.y = state.nativeTrayTranslationY;
-        previousValue.z = state.nativeTrayTranslationZ;
-        previous.Translation(previousValue);
+      try {
+        auto previousValue = previous.Translation();
+        if (previousValue.x == state.appliedTrayTranslationX) {
+          previousValue.x = state.nativeTrayTranslationX;
+          previous.Translation(previousValue);
+        }
+      } catch (winrt::hresult_error const& e) {
+        wchar_t line[192];
+        swprintf_s(line, L"tray-host-adopt: previous restore hr=0x%08X no-throw",
+                   static_cast<unsigned>(e.code().value));
+        AppendTextTrace(line);
+      } catch (...) {
+        AppendTextTrace(L"tray-host-adopt: previous restore exception no-throw");
       }
     }
     if (!state.trayNativeCaptured) {
-      const auto native = host.Translation();
-      state.nativeTrayTranslationX = native.x;
-      state.nativeTrayTranslationY = native.y;
-      state.nativeTrayTranslationZ = native.z;
-      state.trayNativeCaptured = true;
-      {
+      try {
+        // This is a read only probe. Nothing is written until two consecutive observations agree;
+        // the shell's startup/hover animations can expose transient translations (46.5 dip seen).
+        auto value = host.Translation();
+        struct Observed { float x; float y; float z; } now{static_cast<float>(value.x),
+                                                         static_cast<float>(value.y),
+                                                         static_cast<float>(value.z)};
+        if (!state.trayNativeCandidatePending) {
+          state.trayNativeCandidatePending = true;
+          state.trayNativeCandidateX = now.x;
+          state.trayNativeCandidateY = now.y;
+          state.trayNativeCandidateZ = now.z;
+          wchar_t line[256];
+          swprintf_s(line, L"tray-host-native: observation=(%.2f,%.2f,%.2f) stable=0 pending",
+                     static_cast<double>(now.x), static_cast<double>(now.y),
+                     static_cast<double>(now.z));
+          AppendTextTrace(line);
+          return false;
+        }
+        const bool same = std::abs(now.x - state.trayNativeCandidateX) <= 0.001f &&
+                          std::abs(now.y - state.trayNativeCandidateY) <= 0.001f &&
+                          std::abs(now.z - state.trayNativeCandidateZ) <= 0.001f;
+        if (!same) {
+          state.trayNativeCandidateX = now.x;
+          state.trayNativeCandidateY = now.y;
+          state.trayNativeCandidateZ = now.z;
+          wchar_t line[256];
+          swprintf_s(line, L"tray-host-native: observation=(%.2f,%.2f,%.2f) stable=0 changed",
+                     static_cast<double>(now.x), static_cast<double>(now.y),
+                     static_cast<double>(now.z));
+          AppendTextTrace(line);
+          return false;
+        }
+        state.nativeTrayTranslationX = now.x;
+        state.nativeTrayTranslationY = now.y;
+        state.nativeTrayTranslationZ = now.z;
+        state.trayNativeCandidatePending = false;
+        state.trayNativeCaptured = true;
         wchar_t line[256];
-        swprintf_s(line, L"tray-host-native: captured Translation=(%.2f,%.2f,%.2f)",
-                   static_cast<double>(native.x), static_cast<double>(native.y),
-                   static_cast<double>(native.z));
+        swprintf_s(line, L"tray-host-native: captured Translation=(%.2f,%.2f,%.2f) stable=1",
+                   static_cast<double>(now.x), static_cast<double>(now.y),
+                   static_cast<double>(now.z));
         AppendTextTrace(line);
+      } catch (winrt::hresult_error const& e) {
+        wchar_t line[192];
+        swprintf_s(line, L"tray-host-native: read failed hr=0x%08X stable=0 no-throw",
+                   static_cast<unsigned>(e.code().value));
+        AppendTextTrace(line);
+        return false;
+      } catch (...) {
+        AppendTextTrace(L"tray-host-native: read exception stable=0 no-throw");
+        return false;
       }
-      // R27: the host Translation is one of the tray's two vertical carriers. Record its original
-      // value before the first write so unload puts it back, and leave a line when it does.
-      RecordUndo(L"v-align.tray.host.translation", [native] {
-        // Pure audit entry: no XAML access from the unload tail. The recorded native value is 0
-        // here and the running carrier's Y is also 0; post-unload uwpspy proves the live value.
+      // R27 pure audit of the original Y; X restoration below is separate horizontal cleanup.
+      const float nativeY = state.nativeTrayTranslationY;
+      RecordUndo(L"v-align.tray.host.translation", [nativeY] {
         wchar_t line[192];
         swprintf_s(line, L"undo-carrier: tray.host TranslationY=%.2f",
-                   static_cast<double>(native.y));
+                   static_cast<double>(nativeY));
         AppendTextTrace(line);
       });
     }
@@ -7540,25 +7617,29 @@ bool ApplyTrayHostTranslation(TaskbarState& state, FrameworkElement const& host,
   }
   // X carries the horizontal model displacement; Y carries the counterweight for the vertical one.
   // The paint surface omits the repeater's inset relative to the layout the hit rectangles use, so
-  // the inset is added to the grid's RenderTransform (which is what the paint follows) and taken
-  // back out of this Translation (which is what pointer input follows, together with the
-  // transform): the painted icons and their input rectangles stay on the same spot. The shell's own
-  // transient Y (a 46.5 dip transition offset once) is still not adopted - it is replaced by that
-  // counterweight, which is a constant for the whole session.
-  auto value = host.Translation();
-  // The host Translation carries the input counterweight: it cancels the raw layout top (which
-  // already includes the repeater's vertical position) so XAML input lands on the same rect the
-  // detached paint surface draws. The target is passed in from the measured geometry.
-  const float targetY = desiredY;
-  if (std::abs(value.x - desiredX) > 0.001f || std::abs(value.y - targetY) > 0.001f) {
-    value.x = desiredX;
-    value.y = targetY;
-    host.Translation(value);
+  // the inset is added to the grid's RenderTransform (what paint follows) and taken back out of
+  // this Translation (what pointer input follows). The shell's transient Y is not adopted.
+  try {
+    auto value = host.Translation();
+    const float targetY = desiredY;
+    if (std::abs(value.x - desiredX) > 0.001f || std::abs(value.y - targetY) > 0.001f) {
+      value.x = desiredX;
+      value.y = targetY;
+      host.Translation(value);
+    }
+    state.appliedTrayTranslationX = desiredX;
+    return true;
+  } catch (winrt::hresult_error const& e) {
+    wchar_t line[192];
+    swprintf_s(line, L"tray-host-apply: write failed hr=0x%08X no-throw",
+               static_cast<unsigned>(e.code().value));
+    AppendTextTrace(line);
+    return false;
+  } catch (...) {
+    AppendTextTrace(L"tray-host-apply: write exception no-throw");
+    return false;
   }
-  state.appliedTrayTranslationX = desiredX;
-  return true;
 }
-
 // Moves the tray through the tray grid's XAML RenderTransform. Measured on this shell: the tray's
 // paint surface follows the grid's own transform but not its ancestors' Translation, while pointer
 // input follows both. A RenderTransform is therefore the place where the pixels move, and the host
@@ -7653,31 +7734,144 @@ void RememberUiDispatcherQueue() {
 }
 
 // Replays the log on the XAML thread and waits for it, because the caller is about to let the DLL
-// be unmapped.
+// be unmapped. The wait is bounded: if the dispatcher stops pumping, the module pins itself before
+// returning so an already queued callback cannot outlive the mapping it points into.
+int64_t WallClockMs();
+std::atomic<bool> g_undoUiTimedOut{false};
+constexpr DWORD kUndoUiTimeoutMs = 5000;
+
+std::wstring UndoTestMarkerPath(PCWSTR name) {
+  wchar_t temp[MAX_PATH] = {};
+  if (!GetTempPathW(MAX_PATH, temp)) return {};
+  return std::wstring(temp) + name;
+}
+
+DWORD ReadUndoTestDelayMs(bool& drop) {
+  drop = false;
+  const std::wstring path = UndoTestMarkerPath(L"windock-undo-test.txt");
+  if (path.empty()) return 0;
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return 0;
+  char buffer[96] = {};
+  DWORD got = 0;
+  const BOOL ok = ReadFile(file, buffer, sizeof(buffer) - 1, &got, nullptr);
+  CloseHandle(file);
+  if (!ok || !got) return 0;
+  if (strstr(buffer, "drop")) {
+    drop = true;
+    return 0;
+  }
+  if (strstr(buffer, "delay=")) {
+    const unsigned long parsed = strtoul(strstr(buffer, "delay=") + 6, nullptr, 10);
+    return parsed > 30000 ? 30000 : static_cast<DWORD>(parsed);
+  }
+  return 0;
+}
+
+void WriteUndoTestLateMarker(PCWSTR event, DWORD delayMs) {
+  const std::wstring path = UndoTestMarkerPath(L"windock-undo-late.txt");
+  if (path.empty()) return;
+  HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  char buffer[160] = {};
+  const int n = sprintf_s(buffer, "event=%ls wall_ms=%lld delay_ms=%lu tid=%lu\n", event,
+                          static_cast<long long>(WallClockMs()), static_cast<unsigned long>(delayMs),
+                          static_cast<unsigned long>(GetCurrentThreadId()));
+  DWORD written = 0;
+  if (n > 0) WriteFile(file, buffer, static_cast<DWORD>(n), &written, nullptr);
+  CloseHandle(file);
+}
+
 void RunUndoLogOnUiThread() {
+  g_undoUiTimedOut = false;
   if (OnUiThread() || !g_uiDispatcherQueue) {
-    RunUndoLog();
+    try {
+      RunUndoLog();
+    } catch (winrt::hresult_error const& e) {
+      wchar_t line[192];
+      swprintf_s(line, L"undo-log: inline replay hr=0x%08X no-throw",
+                 static_cast<unsigned>(e.code().value));
+      AppendTextTrace(line);
+    } catch (...) {
+      AppendTextTrace(L"undo-log: inline replay exception no-throw");
+    }
     return;
   }
   struct Sync {
     std::binary_semaphore done{0};
   };
   auto sync = std::make_shared<Sync>();
-  bool queued = g_uiDispatcherQueue.TryEnqueue([sync] {
-    RunUndoLog();
-    sync->done.release();
-  });
+  bool testDrop = false;
+  const DWORD testDelay = ReadUndoTestDelayMs(testDrop);
+  bool queued = false;
+  if (testDrop) {
+    AppendTextTrace(L"undo-log: TEST-INJECT drop (callback intentionally not queued)");
+    queued = true;
+  } else {
+    queued = g_uiDispatcherQueue.TryEnqueue([sync, testDelay] {
+      if (testDelay) {
+        WriteUndoTestLateMarker(L"callback-begin", testDelay);
+        Sleep(testDelay);
+      }
+      try {
+        RunUndoLog();
+      } catch (winrt::hresult_error const& e) {
+        wchar_t line[192];
+        swprintf_s(line, L"undo-log: queued replay hr=0x%08X no-throw",
+                   static_cast<unsigned>(e.code().value));
+        AppendTextTrace(line);
+      } catch (...) {
+        AppendTextTrace(L"undo-log: queued replay exception no-throw");
+      }
+      if (testDelay) WriteUndoTestLateMarker(L"callback-finished", testDelay);
+      sync->done.release();
+    });
+  }
   if (!queued) {
     AppendTextTrace(L"undo-log: could not queue on the XAML thread, running inline");
-    RunUndoLog();
+    try {
+      RunUndoLog();
+    } catch (winrt::hresult_error const& e) {
+      wchar_t line[192];
+      swprintf_s(line, L"undo-log: inline fallback hr=0x%08X no-throw",
+                 static_cast<unsigned>(e.code().value));
+      AppendTextTrace(line);
+    } catch (...) {
+      AppendTextTrace(L"undo-log: inline fallback exception no-throw");
+    }
     return;
   }
-  // No timeout: returning before the XAML task finishes would let Windhawk unmap this DLL while
-  // its event-handler/delegate code is still queued or running. The caller keeps the module alive.
-  sync->done.acquire();
-  AppendTextTrace(L"undo-log: XAML task completed");
+  if (sync->done.try_acquire_for(std::chrono::milliseconds(kUndoUiTimeoutMs))) {
+    AppendTextTrace(L"undo-log: XAML task completed within 5000 ms");
+    return;
+  }
+  g_undoUiTimedOut = true;
+  {
+    wchar_t line[240];
+    swprintf_s(line, L"undo-log: TIMEOUT waiting %lu ms for XAML task; outcome=FAIL_SLOW_UI; pinning module",
+               static_cast<unsigned long>(kUndoUiTimeoutMs));
+    AppendTextTrace(line);
+  }
+  SetLastError(ERROR_SUCCESS);
+  HMODULE pinned = nullptr;
+  const BOOL pinOk = GetModuleHandleExW(
+      GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+      reinterpret_cast<LPCWSTR>(&RunUndoLogOnUiThread), &pinned);
+  const DWORD pinError = pinOk ? ERROR_SUCCESS : GetLastError();
+  {
+    wchar_t line[256];
+    swprintf_s(line, L"undo-log: timeout safety pin result=%ls module=%p hr=0x%08lX",
+               pinOk ? L"OK" : L"FAIL", reinterpret_cast<void*>(pinned),
+               static_cast<unsigned long>(pinError));
+    AppendTextTrace(line);
+  }
+  if (!pinOk) {
+    AppendTextTrace(L"undo-log: pin failed; waiting for callback to avoid unmapping live code");
+    sync->done.acquire();
+  }
 }
-
 void RunUndoLog() {
   {
     wchar_t line[128] = {};
@@ -7886,8 +8080,275 @@ std::atomic<int64_t> g_expectedFlyoutAtMs{0};
 std::atomic<bool> g_trayButtonsHooked{false};
 std::atomic<int> g_reportedNotificationCenterKind{0};
 HANDLE g_pipeServerHandle = nullptr;
+HANDLE g_pipeServerStopEvent = nullptr;
+
+// Every pipe operation is overlapped and has a hard deadline. The stop event wins every wait and
+// CancelIoEx is followed by GetOverlappedResult so no kernel operation can outlive its buffers.
+enum class PipeIoStatus { Ok, Stopped, Timeout, Eof, Error };
+constexpr DWORD kPipeFirstByteTimeoutMs = 1500;
+constexpr DWORD kPipeFrameTimeoutMs = 8000;
+constexpr DWORD kPipeWriteTimeoutMs = 1500;
+
+void TracePipeOutcome(PCWSTR stage, PCWSTR outcome, DWORD detail) {
+  wchar_t line[192];
+  swprintf_s(line, L"pipe-server: stage=%s outcome=%s detail=%lu", stage, outcome,
+             static_cast<unsigned long>(detail));
+  AppendTextTrace(line);
+}
+
+PipeIoStatus WaitPipeOverlapped(HANDLE pipe, OVERLAPPED& ov, HANDLE stopEvent, DWORD timeoutMs,
+                                DWORD* transferredOut, DWORD* errorOut) {
+  HANDLE handles[2] = {stopEvent, ov.hEvent};
+  const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, timeoutMs);
+  if (wait == WAIT_OBJECT_0 + 1) {
+    DWORD transferred = 0;
+    const BOOL done = GetOverlappedResult(pipe, &ov, &transferred, FALSE);
+    const DWORD error = done ? ERROR_SUCCESS : GetLastError();
+    *transferredOut = transferred;
+    *errorOut = error;
+    if (done || error == ERROR_MORE_DATA || (transferred > 0 && error == ERROR_BROKEN_PIPE)) {
+      return PipeIoStatus::Ok;
+    }
+    if (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED) {
+      return PipeIoStatus::Eof;
+    }
+    return PipeIoStatus::Error;
+  }
+  if (wait == WAIT_TIMEOUT) {
+    CancelIoEx(pipe, &ov);
+    DWORD ignored = 0;
+    // The cancellation completion is required before the OVERLAPPED storage can go away.
+    GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+    *transferredOut = ignored;
+    *errorOut = ERROR_TIMEOUT;
+    return PipeIoStatus::Timeout;
+  }
+  if (wait == WAIT_OBJECT_0) {
+    CancelIoEx(pipe, &ov);
+    DWORD ignored = 0;
+    GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+    *transferredOut = 0;
+    *errorOut = ERROR_CANCELLED;
+    return PipeIoStatus::Stopped;
+  }
+  *transferredOut = 0;
+  *errorOut = GetLastError();
+  return PipeIoStatus::Error;
+}
+
+PipeIoStatus ReadPipeExact(HANDLE pipe, char* buffer, DWORD length, OVERLAPPED& ov,
+                           HANDLE stopEvent, DWORD timeoutMs, DWORD* totalOut, DWORD* errorOut) {
+  DWORD total = 0;
+  const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+  while (total < length) {
+    if (!ResetEvent(ov.hEvent)) {
+      *totalOut = total;
+      *errorOut = GetLastError();
+      return PipeIoStatus::Error;
+    }
+    DWORD got = 0;
+    const BOOL ok = ReadFile(pipe, buffer + total, length - total, &got, &ov);
+    DWORD error = ERROR_SUCCESS;
+    if (ok) {
+      if (got == 0) {
+        *totalOut = total;
+        *errorOut = ERROR_NO_DATA;
+        return total == 0 ? PipeIoStatus::Eof : PipeIoStatus::Error;
+      }
+      total += got;
+      continue;
+    }
+    error = GetLastError();
+    if (error == ERROR_MORE_DATA) {
+      if (got > 0) {
+        total += got;
+        continue;
+      }
+      *totalOut = total;
+      *errorOut = error;
+      return PipeIoStatus::Error;
+    }
+    if (error != ERROR_IO_PENDING) {
+      *totalOut = total;
+      *errorOut = error;
+      return (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED)
+                 ? PipeIoStatus::Eof
+                 : PipeIoStatus::Error;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (now >= deadline) {
+      CancelIoEx(pipe, &ov);
+      DWORD ignored = 0;
+      GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+      *totalOut = total;
+      *errorOut = ERROR_TIMEOUT;
+      return PipeIoStatus::Timeout;
+    }
+    DWORD transferred = 0;
+    const PipeIoStatus status =
+        WaitPipeOverlapped(pipe, ov, stopEvent, static_cast<DWORD>(deadline - now), &transferred,
+                           &error);
+    if (transferred > 0) total += transferred;
+    if (status != PipeIoStatus::Ok) {
+      *totalOut = total;
+      *errorOut = error;
+      if (status == PipeIoStatus::Eof && total > 0) {
+        // A clean EOF can carry the final bytes of this small frame; return them once, then the
+        // next call observes the closed end.
+        return total == length ? PipeIoStatus::Ok : status;
+      }
+      return status;
+    }
+  }
+  *totalOut = total;
+  *errorOut = ERROR_SUCCESS;
+  return PipeIoStatus::Ok;
+}
+
+PipeIoStatus WritePipeAll(HANDLE pipe, const char* buffer, DWORD length, OVERLAPPED& ov,
+                          HANDLE stopEvent, DWORD timeoutMs, DWORD* totalOut, DWORD* errorOut) {
+  DWORD total = 0;
+  const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+  while (total < length) {
+    if (!ResetEvent(ov.hEvent)) {
+      *totalOut = total;
+      *errorOut = GetLastError();
+      return PipeIoStatus::Error;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(pipe, buffer + total, length - total, &written, &ov);
+    if (ok) {
+      if (written == 0) {
+        *totalOut = total;
+        *errorOut = ERROR_NO_DATA;
+        return PipeIoStatus::Error;
+      }
+      total += written;
+      continue;
+    }
+    DWORD error = GetLastError();
+    if (error != ERROR_IO_PENDING) {
+      *totalOut = total;
+      *errorOut = error;
+      return (error == ERROR_BROKEN_PIPE || error == ERROR_PIPE_NOT_CONNECTED || error == ERROR_NO_DATA)
+                 ? PipeIoStatus::Eof
+                 : PipeIoStatus::Error;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (now >= deadline) {
+      CancelIoEx(pipe, &ov);
+      DWORD ignored = 0;
+      GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+      *totalOut = total;
+      *errorOut = ERROR_TIMEOUT;
+      return PipeIoStatus::Timeout;
+    }
+    DWORD transferred = 0;
+    const PipeIoStatus status =
+        WaitPipeOverlapped(pipe, ov, stopEvent, static_cast<DWORD>(deadline - now), &transferred,
+                           &error);
+    if (transferred > 0) total += transferred;
+    if (status != PipeIoStatus::Ok) {
+      *totalOut = total;
+      *errorOut = error;
+      return status;
+    }
+  }
+  *totalOut = total;
+  *errorOut = ERROR_SUCCESS;
+  return PipeIoStatus::Ok;
+}
+
+bool HandleDockEdgeClient(HANDLE pipe, OVERLAPPED& ov, HANDLE stopEvent) {
+  DWORD got = 0;
+  DWORD error = 0;
+  char request = 0;
+  PipeIoStatus status = ReadPipeExact(pipe, &request, 1, ov, stopEvent, kPipeFirstByteTimeoutMs, &got, &error);
+  if (status != PipeIoStatus::Ok) {
+    TracePipeOutcome(L"read-request", status == PipeIoStatus::Timeout ? L"timeout"
+                    : status == PipeIoStatus::Stopped ? L"stopped"
+                    : status == PipeIoStatus::Eof ? L"eof" : L"error", error);
+    return false;
+  }
+  char reply[8] = {};
+  DWORD replyLength = 0;
+  bool sent = false;
+  if (request == 0) {
+    const int edge = g_dockRightEdgeForFlyout.load();
+    memcpy(reply, &edge, sizeof(edge));
+    replyLength = sizeof(edge);
+  } else if (request == 2) {
+    const uint64_t reported = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+        g_reportedNotificationCenterWnd.load()));
+    memcpy(reply, &reported, sizeof(reported));
+    replyLength = sizeof(reported);
+  } else if (request == 3) {
+    struct Report {
+      uint64_t hwnd;
+      int32_t kind;
+    } report{};
+    DWORD payloadGot = 0;
+    DWORD payloadError = 0;
+    const PipeIoStatus readStatus =
+        ReadPipeExact(pipe, reinterpret_cast<char*>(&report), sizeof(report), ov, stopEvent,
+                      kPipeFrameTimeoutMs, &payloadGot, &payloadError);
+    if (readStatus != PipeIoStatus::Ok || payloadGot != sizeof(report)) {
+      TracePipeOutcome(L"read-payload",
+                       readStatus == PipeIoStatus::Timeout ? L"timeout"
+                       : readStatus == PipeIoStatus::Stopped ? L"stopped"
+                       : readStatus == PipeIoStatus::Eof ? L"eof-partial" : L"error",
+                       readStatus == PipeIoStatus::Ok ? payloadGot : payloadError);
+      return false;
+    }
+    g_reportedNotificationCenterWnd =
+        reinterpret_cast<HWND>(static_cast<uintptr_t>(report.hwnd));
+    g_reportedNotificationCenterKind = report.kind;
+    reply[0] = 1;
+    replyLength = 1;
+  } else {
+    TracePipeOutcome(L"request", L"invalid", static_cast<DWORD>(static_cast<unsigned char>(request)));
+    return false;
+  }
+  DWORD sentBytes = 0;
+  DWORD writeError = 0;
+  const PipeIoStatus writeStatus = WritePipeAll(pipe, reply, replyLength, ov, stopEvent,
+                                                kPipeWriteTimeoutMs, &sentBytes, &writeError);
+  if (writeStatus != PipeIoStatus::Ok) {
+    TracePipeOutcome(L"write-reply", writeStatus == PipeIoStatus::Timeout ? L"timeout"
+                    : writeStatus == PipeIoStatus::Stopped ? L"stopped"
+                    : writeStatus == PipeIoStatus::Eof ? L"eof" : L"error", writeError);
+    return false;
+  }
+  sent = sentBytes == replyLength;
+  if (sent) {
+    // A tiny reply still sits in the outbound buffer. DisconnectNamedPipe discards unread data,
+    // and FlushFileBuffers has no timeout on an uncooperative peer. Waiting for the one-shot
+    // client to read and close is bounded, keeps the reply deliverable, and lets an unresponsive
+    // peer be cancelled through the same OVERLAPPED stop path.
+    const ULONGLONG deadline = GetTickCount64() + kPipeWriteTimeoutMs;
+    char unexpected = 0;
+    DWORD ignoredGot = 0;
+    DWORD drainError = 0;
+    PipeIoStatus drain = PipeIoStatus::Timeout;
+    while (GetTickCount64() < deadline) {
+      const DWORD remaining = static_cast<DWORD>(deadline - GetTickCount64());
+      drain = ReadPipeExact(pipe, &unexpected, 1, ov, stopEvent, remaining, &ignoredGot, &drainError);
+      if (drain == PipeIoStatus::Ok) continue;
+      break;
+    }
+    if (drain == PipeIoStatus::Stopped) {
+      TracePipeOutcome(L"reply-drain", L"stopped", drainError);
+    } else if (drain != PipeIoStatus::Eof) {
+      TracePipeOutcome(L"reply-drain", drain == PipeIoStatus::Timeout ? L"timeout" : L"closed",
+                       drainError);
+    }
+  }
+  return sent;
+}
 
 DWORD WINAPI DockEdgePipeThread(LPVOID) {
+  HANDLE stopEvent = g_pipeServerStopEvent;
+  if (!stopEvent) return 0;
   while (g_pipeServerRunning.load()) {
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -7898,14 +8359,12 @@ DWORD WINAPI DockEdgePipeThread(LPVOID) {
     }
     sa.lpSecurityDescriptor = descriptor;
     HANDLE pipe = CreateNamedPipeW(
-        kDockEdgePipeName, PIPE_ACCESS_DUPLEX,
-        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        kDockEdgePipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_UNLIMITED_INSTANCES, 64, 64, 0, &sa);
     LocalFree(descriptor);
     if (pipe == INVALID_HANDLE_VALUE) {
-      wchar_t line[160] = {};
-      swprintf_s(line, L"pipe-server-fail: err=%lu", GetLastError());
-      AppendTextTrace(line);
+      TracePipeOutcome(L"create", L"error", GetLastError());
       return 0;
     }
     {
@@ -7916,70 +8375,48 @@ DWORD WINAPI DockEdgePipeThread(LPVOID) {
       }
     }
     g_pipeServerHandle = pipe;
-    // PIPE_NOWAIT makes waiting for a client a bounded poll. The old blocking accept raced a
-    // single CancelSynchronousIo at unload and could block forever after the cancellation landed
-    // before ConnectNamedPipe entered the kernel. This loop always reaches the running check.
-    bool connected = false;
-    while (g_pipeServerRunning.load()) {
-      if (ConnectNamedPipe(pipe, nullptr)) {
-        connected = true;
-        break;
-      }
-      const DWORD connectError = GetLastError();
-      if (connectError == ERROR_PIPE_CONNECTED) {
-        connected = true;
-        break;
-      }
-      if (connectError == ERROR_PIPE_LISTENING || connectError == ERROR_NO_DATA) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        continue;
-      }
-      break;
+    HANDLE ioEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ioEvent) {
+      TracePipeOutcome(L"create-io-event", L"error", GetLastError());
+      CloseHandle(pipe);
+      g_pipeServerHandle = nullptr;
+      return 0;
     }
-    if (connected) {
-      // Request byte:
-      //   0  -> reply 4 bytes: the dock's right edge
-      //   2  -> reply 8 bytes: the HWND the sandbox identified as the notification centre
-      //   3  -> read 12 bytes (HWND + kind): the sandbox reporting what a window is
-      char request = 0;
-      DWORD read = 0;
-      if (ReadFile(pipe, &request, 1, &read, nullptr)) {
-        DWORD written = 0;
-        if (request == 0) {
-          int edge = g_dockRightEdgeForFlyout.load();
-          WriteFile(pipe, &edge, sizeof(edge), &written, nullptr);
-        } else if (request == 2) {
-          uint64_t reported =
-              static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
-                  g_reportedNotificationCenterWnd.load()));
-          WriteFile(pipe, &reported, sizeof(reported), &written, nullptr);
-        } else if (request == 3) {
-          struct Report {
-            uint64_t hwnd;
-            int32_t kind;
-          } report{};
-          DWORD got = 0;
-          if (ReadFile(pipe, &report, sizeof(report), &got, nullptr) &&
-              got == sizeof(report)) {
-            // The sandbox reads the window's own title, which is a XAML-level property this
-            // side cannot see, so its verdict is authoritative for that HWND.
-            g_reportedNotificationCenterWnd =
-                reinterpret_cast<HWND>(static_cast<uintptr_t>(report.hwnd));
-            g_reportedNotificationCenterKind = report.kind;
-            char ack = 1;
-            WriteFile(pipe, &ack, 1, &written, nullptr);
-          }
-        }
-        FlushFileBuffers(pipe);
+    OVERLAPPED ov{};
+    ov.hEvent = ioEvent;
+    bool connected = false;
+    BOOL ok = ConnectNamedPipe(pipe, &ov);
+    DWORD connectError = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok || connectError == ERROR_PIPE_CONNECTED) {
+      connected = true;
+    } else if (connectError == ERROR_IO_PENDING) {
+      HANDLE handles[2] = {stopEvent, ioEvent};
+      const DWORD wait = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+      if (wait == WAIT_OBJECT_0 + 1) {
+        DWORD ignored = 0;
+        const BOOL result = GetOverlappedResult(pipe, &ov, &ignored, FALSE);
+        const DWORD doneError = result ? ERROR_SUCCESS : GetLastError();
+        connected = result || doneError == ERROR_PIPE_CONNECTED;
+      } else if (wait == WAIT_OBJECT_0) {
+        CancelIoEx(pipe, &ov);
+        DWORD ignored = 0;
+        GetOverlappedResult(pipe, &ov, &ignored, TRUE);
+        TracePipeOutcome(L"accept", L"stopped", ERROR_CANCELLED);
       }
+    } else {
+      TracePipeOutcome(L"accept", L"error", connectError);
+    }
+    if (connected && g_pipeServerRunning.load()) {
+      ResetEvent(ioEvent);
+      HandleDockEdgeClient(pipe, ov, stopEvent);
     }
     DisconnectNamedPipe(pipe);
     CloseHandle(pipe);
+    CloseHandle(ioEvent);
     g_pipeServerHandle = nullptr;
   }
   return 0;
 }
-
 int QueryDockEdgeFromPipe();
 HWND QueryReportedNotificationCenterHwnd();
 
@@ -8018,6 +8455,12 @@ void StartDockEdgePipeServer() {
   if (g_pipeServerRunning.exchange(true)) return;
   // A plain worker thread: it never touches XAML, it only serves a number.
   if (g_dockEdgePipeServerThread.joinable()) g_dockEdgePipeServerThread.join();
+  if (!g_pipeServerStopEvent) g_pipeServerStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!g_pipeServerStopEvent || !ResetEvent(g_pipeServerStopEvent)) {
+    g_pipeServerRunning = false;
+    TracePipeOutcome(L"start", L"error-no-stop-event", GetLastError());
+    return;
+  }
   g_dockEdgePipeServerThread = std::thread([] { DockEdgePipeThread(nullptr); });
 }
 
@@ -8025,8 +8468,13 @@ void StopFlyoutServicesForUnload() {
   g_flyoutWorkerRunning = false;
   if (g_flyoutWorkerThread.joinable()) g_flyoutWorkerThread.join();
   g_pipeServerRunning = false;
+  if (g_pipeServerStopEvent) SetEvent(g_pipeServerStopEvent);
   if (g_dockEdgePipeServerThread.joinable()) {
     g_dockEdgePipeServerThread.join();
+  }
+  if (g_pipeServerStopEvent) {
+    CloseHandle(g_pipeServerStopEvent);
+    g_pipeServerStopEvent = nullptr;
   }
   AppendTextTrace(L"unload-clean: flyout worker and pipe server joined");
 }
@@ -8191,8 +8639,26 @@ struct Scheduler {
 
   void stop() {
     if (timer) {
-      timer.Stop();
-      if (tickToken) timer.Tick(tickToken);
+      try {
+        timer.Stop();
+      } catch (winrt::hresult_error const& e) {
+        wchar_t line[192];
+        swprintf_s(line, L"unload-clean: scheduler timer.Stop hr=0x%08X no-throw continue",
+                   static_cast<unsigned>(e.code().value));
+        AppendTextTrace(line);
+      } catch (...) {
+        AppendTextTrace(L"unload-clean: scheduler timer.Stop exception no-throw continue");
+      }
+      try {
+        if (tickToken) timer.Tick(tickToken);
+      } catch (winrt::hresult_error const& e) {
+        wchar_t line[192];
+        swprintf_s(line, L"unload-clean: scheduler Tick detach hr=0x%08X no-throw continue",
+                   static_cast<unsigned>(e.code().value));
+        AppendTextTrace(line);
+      } catch (...) {
+        AppendTextTrace(L"unload-clean: scheduler Tick detach exception no-throw continue");
+      }
       tickToken = {};
       timer = nullptr;
     }
@@ -8890,10 +9356,12 @@ void UnbindTrayFrameCentered() {
         AppendTextTrace(L"unload-clean: trayFrame.LayoutUpdated unsubscribed");
       }
     } catch (winrt::hresult_error const& e) {
-      wchar_t line[192];
-      swprintf_s(line, L"unload-clean: trayFrame.LayoutUpdated detach hr=0x%08X",
+      wchar_t line[224];
+      swprintf_s(line, L"unload-clean: trayFrame.LayoutUpdated detach hr=0x%08X no-throw continue",
                  static_cast<unsigned>(e.code().value));
       AppendTextTrace(line);
+    } catch (...) {
+      AppendTextTrace(L"unload-clean: trayFrame.LayoutUpdated detach exception no-throw continue");
     }
     g_trayFrameLayoutToken = {};
     g_trayFrameCentered = nullptr;
@@ -9393,13 +9861,15 @@ void DetachLayoutProbe() {
       g_layoutUpdatedAttached = false;
       AppendTextTrace(L"unload-clean: root.LayoutUpdated unsubscribed");
     } catch (winrt::hresult_error const& e) {
-      wchar_t line[192];
-      swprintf_s(line, L"unload-clean: root.LayoutUpdated detach hr=0x%08X",
+      wchar_t line[224];
+      swprintf_s(line, L"unload-clean: root.LayoutUpdated detach hr=0x%08X no-throw continue",
                  static_cast<unsigned>(e.code().value));
       AppendTextTrace(line);
-      g_layoutUpdatedToken = {};
-      g_layoutUpdatedAttached = false;
+    } catch (...) {
+      AppendTextTrace(L"unload-clean: root.LayoutUpdated detach exception no-throw continue");
     }
+    g_layoutUpdatedToken = {};
+    g_layoutUpdatedAttached = false;
   }
   g_probeRoot = {};
   g_probeStart = {};
@@ -9422,10 +9892,12 @@ void StopRenderTicker() {
     }
     if (g_unloading) AppendTextTrace(L"unload-clean: CompositionTarget.Rendering unsubscribed");
   } catch (winrt::hresult_error const& e) {
-    wchar_t line[192];
-    swprintf_s(line, L"unload-clean: Rendering detach hr=0x%08X",
+    wchar_t line[224];
+    swprintf_s(line, L"unload-clean: Rendering detach hr=0x%08X no-throw continue",
                static_cast<unsigned>(e.code().value));
     AppendTextTrace(line);
+  } catch (...) {
+    AppendTextTrace(L"unload-clean: Rendering detach exception no-throw continue");
   }
   g_renderToken = {};
   g_renderTickerAttached = false;
@@ -13265,9 +13737,15 @@ void StopDetachUiTimer(winrt::Windows::System::DispatcherQueueTimer& timer,
   } catch (winrt::hresult_error const& e) {
     token = {};
     timer = nullptr;
-    wchar_t line[160];
-    swprintf_s(line, L"unload-clean: timer %s detach hr=0x%08X", name,
+    wchar_t line[192];
+    swprintf_s(line, L"unload-clean: timer %s detach hr=0x%08X no-throw continue", name,
                static_cast<unsigned>(e.code().value));
+    AppendTextTrace(line);
+  } catch (...) {
+    token = {};
+    timer = nullptr;
+    wchar_t line[160];
+    swprintf_s(line, L"unload-clean: timer %s detach exception no-throw continue", name);
     AppendTextTrace(line);
   }
 }
@@ -13282,35 +13760,83 @@ void CleanupXamlBindingsOnUiThread() {
   StopRenderTicker();
   DetachLayoutProbe();
   UnbindTrayFrameCentered();
-  CleanupDebounce();
-  coro::scheduler().stop();
+  try {
+    CleanupDebounce();
+  } catch (winrt::hresult_error const& e) {
+    wchar_t line[208];
+    swprintf_s(line, L"unload-clean: debounce cleanup hr=0x%08X no-throw continue",
+               static_cast<unsigned>(e.code().value));
+    AppendTextTrace(line);
+  } catch (...) {
+    AppendTextTrace(L"unload-clean: debounce cleanup exception no-throw continue");
+  }
+  try {
+    coro::scheduler().stop();
+  } catch (winrt::hresult_error const& e) {
+    wchar_t line[208];
+    swprintf_s(line, L"unload-clean: scheduler cleanup hr=0x%08X no-throw continue",
+               static_cast<unsigned>(e.code().value));
+    AppendTextTrace(line);
+  } catch (...) {
+    AppendTextTrace(L"unload-clean: scheduler cleanup exception no-throw continue");
+  }
   AppendTextTrace(L"unload-clean: XAML bindings and timers complete");
 }
-
 void RestoreTrayHostTranslationXOnUiThread() {
   for (auto& entry : g_taskbarStates) {
     auto& state = entry.second;
-    auto host = state.translatedTrayHost.get();
-    if (!host) continue;
-    auto value = host.Translation();
-    if (value.x == state.appliedTrayTranslationX) {
-      value.x = state.nativeTrayTranslationX;
-      host.Translation(value);
+    try {
+      auto host = state.translatedTrayHost.get();
+      if (!host) {
+        AppendTextTrace(L"unload-clean: tray.host TranslationX restore outcome=skip reason=host-expired");
+        continue;
+      }
+      if (!state.trayNativeCaptured) {
+        AppendTextTrace(L"unload-clean: tray.host TranslationX restore outcome=skip reason=native-not-confirmed");
+        continue;
+      }
+      const auto current = host.Translation();
+      if (current.x != state.appliedTrayTranslationX) {
+        wchar_t line[256];
+        swprintf_s(line,
+                   L"unload-clean: tray.host TranslationX restore outcome=skip reason=not-self-applied "
+                   L"current=%.2f applied=%.2f",
+                   static_cast<double>(current.x), static_cast<double>(state.appliedTrayTranslationX));
+        AppendTextTrace(line);
+        continue;
+      }
+      auto restored = current;
+      // Only self-applied X is ours. Y/Z remain the live carrier values (native on this machine).
+      restored.x = state.nativeTrayTranslationX;
+      host.Translation(restored);
       const auto verified = host.Translation();
-      wchar_t line[288];
+      if (verified.x == restored.x && verified.y == current.y && verified.z == current.z) {
+        wchar_t line[300];
+        swprintf_s(line,
+                   L"unload-clean: tray.host TranslationX restore outcome=OK wrote=(%.2f,%.2f,%.2f) "
+                   L"verified=(%.2f,%.2f,%.2f)",
+                   static_cast<double>(restored.x), static_cast<double>(restored.y),
+                   static_cast<double>(restored.z), static_cast<double>(verified.x),
+                   static_cast<double>(verified.y), static_cast<double>(verified.z));
+        AppendTextTrace(line);
+      } else {
+        wchar_t line[320];
+        swprintf_s(line,
+                   L"unload-clean: tray.host TranslationX restore outcome=FAIL reason=readback-mismatch "
+                   L"expected=(%.2f,%.2f,%.2f) verified=(%.2f,%.2f,%.2f) no-throw continue",
+                   static_cast<double>(restored.x), static_cast<double>(restored.y),
+                   static_cast<double>(restored.z), static_cast<double>(verified.x),
+                   static_cast<double>(verified.y), static_cast<double>(verified.z));
+        AppendTextTrace(line);
+      }
+    } catch (winrt::hresult_error const& e) {
+      wchar_t line[240];
       swprintf_s(line,
-                 L"unload-clean: tray.host TranslationX restored wrote=(%.2f,%.2f,%.2f) "
-                 L"verified=(%.2f,%.2f,%.2f)",
-                 static_cast<double>(value.x), static_cast<double>(value.y),
-                 static_cast<double>(value.z), static_cast<double>(verified.x),
-                 static_cast<double>(verified.y), static_cast<double>(verified.z));
+                 L"unload-clean: tray.host TranslationX restore outcome=FAIL hr=0x%08X no-throw continue",
+                 static_cast<unsigned>(e.code().value));
       AppendTextTrace(line);
-    } else {
-      wchar_t line[224];
-      swprintf_s(line,
-                 L"unload-clean: tray.host TranslationX restore skipped current=%.2f applied=%.2f",
-                 static_cast<double>(value.x), static_cast<double>(state.appliedTrayTranslationX));
-      AppendTextTrace(line);
+    } catch (...) {
+      AppendTextTrace(L"unload-clean: tray.host TranslationX restore outcome=FAIL exception no-throw continue");
     }
   }
 }
@@ -13438,7 +13964,9 @@ void Wh_ModBeforeUninit() {
   // ApplySettings defaults here (it rebuilds XAML and can wake follow/animation paths). Captured
   // undo entries are restored on the XAML thread in reverse order.
   RunUndoLogOnUiThread();
-  if (uiWindow && IsWindow(uiWindow)) {
+  if (g_undoUiTimedOut.load()) {
+    AppendTextTrace(L"unload-clean: final UI reference release skipped reason=undo-timeout-module-pinned");
+  } else if (uiWindow && IsWindow(uiWindow)) {
     const bool released = RunFromWindowThread(
         uiWindow, [](void*) { ReleaseUiOwnedReferencesOnUiThread(); }, nullptr);
     AppendTextTrace(released ? L"unload-clean: final UI reference barrier returned"
@@ -13450,6 +13978,10 @@ void Wh_ModBeforeUninit() {
 }
 void Wh_ModUninit() {
   AppendTextTrace(L"uninit: begin");
+  if (g_undoUiTimedOut.load()) {
+    AppendTextTrace(L"uninit: timeout failure path leaves pinned module and logger intact; no XAML teardown");
+    return;
+  }
   if (!g_PartialMode) {
     Wh_ModUninitTBIconSize();
     Wh_ModUninitStartButtonPosition();
@@ -13460,13 +13992,25 @@ void Wh_ModUninit() {
   }
   // These are idempotent for explorer (already stopped on the XAML thread) and are the common
   // teardown for partial mode, which has no taskbar XAML undo but still owns these callbacks.
-  CleanupDebounce();
-  coro::scheduler().stop();
+  try {
+    CleanupDebounce();
+  } catch (...) {
+    AppendTextTrace(L"unload-clean: debounce cleanup threw in common teardown no-throw continue");
+  }
+  try {
+    coro::scheduler().stop();
+  } catch (...) {
+    AppendTextTrace(L"unload-clean: scheduler cleanup threw in common teardown no-throw continue");
+  }
   if (g_pipeServerHandle) {
     g_pipeServerHandle = nullptr;
   }
   if (g_flyoutSubclassedWnd) {
-    RemoveWindowSubclass(g_flyoutSubclassedWnd, FlyoutEdgeSubclassProc, 1);
+    try {
+      RemoveWindowSubclass(g_flyoutSubclassedWnd, FlyoutEdgeSubclassProc, 1);
+    } catch (...) {
+      AppendTextTrace(L"unload-clean: flyout subclass removal threw no-throw continue");
+    }
     g_flyoutSubclassedWnd = nullptr;
     AppendTextTrace(L"unload-clean: flyout subclass removed");
   }

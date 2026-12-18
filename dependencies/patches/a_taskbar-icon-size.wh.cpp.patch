@@ -1,7 +1,7 @@
 diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp
 --- a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp
 +++ b/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp
-@@ -418,6 +418,11 @@
+@@ -221,6 +221,11 @@
  void ApplySettingsDebounced();
  void ApplySettingsFromTaskbarThreadIfRequired();
  bool g_invalidateDimensions =true;
@@ -13,7 +13,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
  bool IsStartMenuOrbLeftAligned() {
      DWORD value = 0;
      DWORD size = sizeof(value);
-@@ -2262,6 +2267,11 @@
+@@ -2065,6 +2070,11 @@
              }
          }
      }
@@ -25,7 +25,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
  }
  
  // Taskbar extensions, such as the search button, size their icons with the
-@@ -2878,17 +2888,27 @@
+@@ -2681,17 +2691,27 @@
  
  void LoadSettingsTBIconSize() {
      g_settings_tbiconsize.taskbarHeight = Wh_GetIntSetting(L"TaskbarHeight");
