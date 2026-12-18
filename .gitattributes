@@ -1,0 +1,4 @@
+# Hook scripts run through sh; keep LF even when core.autocrlf=true.
+.githooks/* text eol=lf
+tools/check_generated_commit.py text eol=lf
+tools/install_githooks.py text eol=lf
