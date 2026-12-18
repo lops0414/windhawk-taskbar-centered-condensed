@@ -9145,17 +9145,22 @@ double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount,
                                  .try_as<Controls::Grid>()) {
         const double panelWidth = togglePanel.Width();
         if (panelWidth > 0) {
-          const auto pad = togglePanel.Padding();
           const bool isStartButton =
               winrt::Windows::UI::Xaml::Automation::AutomationProperties::GetAutomationId(child) ==
               L"StartButton";
           // Upstream's dynamic-scaling unload guard leaves the customized 48-dip button extent
           // on these two shell-owned panels. Its own native baseline is the 44-dip medium
-          // extent plus padding and the start-button correction (-3, others -4).
-          const double nativeWidth = 44.0 + static_cast<double>(pad.Left + pad.Right) +
-                                     (isStartButton ? -3.0 : -4.0);
+          // extent plus padding and the start-button correction (-3, others -4). The padding is
+          // read at undo time: the first startup pass can still expose the shell's transient
+          // pre-template padding, which must not become the restored width.
           RecordUndo(UndoKey(winrt::get_abi(togglePanel), L"nativeTogglePanelWidth"),
-                     [togglePanel, nativeWidth] { togglePanel.Width(nativeWidth); });
+                     [togglePanel, isStartButton] {
+                       const auto pad = togglePanel.Padding();
+                       const double nativeWidth =
+                           44.0 + static_cast<double>(pad.Left + pad.Right) +
+                           (isStartButton ? -3.0 : -4.0);
+                       togglePanel.Width(nativeWidth);
+                     });
         }
       }
     }
