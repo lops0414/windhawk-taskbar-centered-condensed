@@ -9155,11 +9155,22 @@ double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount,
           // pre-template padding, which must not become the restored width.
           RecordUndo(UndoKey(winrt::get_abi(togglePanel), L"nativeTogglePanelWidth"),
                      [togglePanel, isStartButton] {
+                       // Measured native taskbar baseline (no mod): the Start button panel and the
+                       // mirrored second toggle are 45 and 44 dip at native 48-dip taskbar height.
+                       // Do not derive these from undo-time padding: the shell is mid-relayout and
+                       // still exposes transient template padding there.
+                       double nativeWidth = static_cast<double>(g_originalTaskbarHeight) +
+                                            (isStartButton ? -3.0 : -4.0);
                        const auto pad = togglePanel.Padding();
-                       const double nativeWidth =
-                           44.0 + static_cast<double>(pad.Left + pad.Right) +
-                           (isStartButton ? -3.0 : -4.0);
                        togglePanel.Width(nativeWidth);
+                       wchar_t line[240];
+                       swprintf_s(line,
+                                  L"undo-restore-detail: togglePanel isStart=%d pad=(%.1f,%.1f,%.1f,%.1f) set=%.1f readback=%.1f",
+                                  isStartButton ? 1 : 0, static_cast<double>(pad.Left),
+                                  static_cast<double>(pad.Top), static_cast<double>(pad.Right),
+                                  static_cast<double>(pad.Bottom), nativeWidth,
+                                  static_cast<double>(togglePanel.Width()));
+                       AppendTextTrace(line);
                      });
         }
       }
