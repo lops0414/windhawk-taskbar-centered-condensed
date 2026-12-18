@@ -6,6 +6,20 @@ import subprocess
 
 from art import *
 
+# Active upstream inputs are pinned to an immutable 6-character commit prefix, never a
+# movable ref. Resolve a full commit SHA first, then put its unique 6-hex prefix here and
+# rebuild the corresponding patch with tools/make_patch.py --write whenever it changes.
+UPSTREAM_PIN_RE = re.compile(r"^[0-9a-f]{6}$")
+
+
+def validate_upstream_pin(hash_sha):
+    if not isinstance(hash_sha, str) or not UPSTREAM_PIN_RE.fullmatch(hash_sha):
+        raise ValueError(
+            "upstream pin must be exactly 6 lowercase hex characters from a full commit SHA; "
+            "branches, tags, HEAD and longer abbreviations are not allowed: "
+            f"{hash_sha!r}")
+    return hash_sha
+
 # 初始定义（后续会被主函数覆盖）
 mod_parts_dir = "mod-parts"
 hooks_dir = os.path.join(mod_parts_dir, "hooks")
@@ -176,7 +190,8 @@ class URLProcessor(ABC):
 ######################################################################
 
 class TaskbarIconSizeMod(URLProcessor):
-    def __init__(self, hash_sha: str = "refs/heads/main"):
+    def __init__(self, hash_sha: str):
+        hash_sha = validate_upstream_pin(hash_sha)
         base_url_template = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/{}/mods/taskbar-icon-size.wh.cpp"
         url = base_url_template.format(hash_sha)
         super().__init__(url, "TBIconSize", "a")
@@ -199,7 +214,8 @@ class TaskbarIconSizeMod(URLProcessor):
 
 
 class StartButtonPosition(URLProcessor):
-    def __init__(self, hash_sha: str = "refs/heads/main"):
+    def __init__(self, hash_sha: str):
+        hash_sha = validate_upstream_pin(hash_sha)
         base_url_template = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/{}/mods/taskbar-start-button-position.wh.cpp"
         url = base_url_template.format(hash_sha)
         super().__init__(url, "StartButtonPosition", "b")
@@ -238,7 +254,8 @@ class StartButtonPosition(URLProcessor):
 ######################################################################
 
 class TaskbarStylerMod(URLProcessor):
-    def __init__(self, hash_sha: str = "refs/heads/main"):
+    def __init__(self, hash_sha: str):
+        hash_sha = validate_upstream_pin(hash_sha)
         base_url_template = "https://raw.githubusercontent.com/ramensoftware/windhawk-mods/{}/mods/windows-11-taskbar-styler.wh.cpp"
         url = base_url_template.format(hash_sha)
         super().__init__(url, "BlurBrush", "c")
@@ -259,11 +276,16 @@ def generate_mod_art():
     print(generate_slash_block("WinDock"))
 
 
+# Immutable upstream pins. Each prefix uniquely resolves to the full commit named beside it.
+PIN_TASKBAR_ICON_SIZE = "318865"       # 3188655e208afff19e3cd85523aaeb949df54315, v1.3.11
+PIN_START_BUTTON_POSITION = "54e95f"   # 54e95fd3803a9905cd554a31e1b0c9cab8130665, v1.3.5
+
+
 def build_mods():
     return [
-        TaskbarIconSizeMod(hash_sha="3188655e2"),
-        StartButtonPosition(hash_sha="8854f71d0"),
-        # TaskbarStylerMod(hash_sha="423d961"),
+        TaskbarIconSizeMod(hash_sha=PIN_TASKBAR_ICON_SIZE),
+        StartButtonPosition(hash_sha=PIN_START_BUTTON_POSITION),
+        # TaskbarStylerMod(hash_sha="423d96")  # intentionally inactive, not part of WinDock
     ]
 
 
