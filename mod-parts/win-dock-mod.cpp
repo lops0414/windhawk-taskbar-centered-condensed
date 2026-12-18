@@ -492,59 +492,46 @@ bool ApplyTrayHostTranslation(TaskbarState& state, FrameworkElement const& host,
     }
     if (!state.trayNativeCaptured) {
       try {
-        // This is a read only probe. Nothing is written until two consecutive observations agree;
-        // the shell's startup/hover animations can expose transient translations (46.5 dip seen).
-        auto value = host.Translation();
-        struct Observed { float x; float y; float z; } now{static_cast<float>(value.x),
-                                                         static_cast<float>(value.y),
-                                                         static_cast<float>(value.z)};
-        if (!state.trayNativeCandidatePending) {
-          state.trayNativeCandidatePending = true;
-          state.trayNativeCandidateX = now.x;
-          state.trayNativeCandidateY = now.y;
-          state.trayNativeCandidateZ = now.z;
-          wchar_t line[256];
-          swprintf_s(line, L"tray-host-native: observation=(%.2f,%.2f,%.2f) stable=0 pending",
-                     static_cast<double>(now.x), static_cast<double>(now.y),
-                     static_cast<double>(now.z));
-          AppendTextTrace(line);
-          return false;
+        // Read-only sampling happens before any write. The very first ApplyStyle must still apply
+        // the input translation; withholding it until a later pass left hit rects at native x.
+        // Only two consecutive equal samples are eligible as the native for unload restoration.
+        float candidateX = 0.0f, candidateY = 0.0f, candidateZ = 0.0f;
+        bool haveCandidate = false;
+        bool confirmed = false;
+        int samples = 0;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+          const auto observedRaw = host.Translation();
+          const float ox = static_cast<float>(observedRaw.x);
+          const float oy = static_cast<float>(observedRaw.y);
+          const float oz = static_cast<float>(observedRaw.z);
+          ++samples;
+          if (haveCandidate && std::abs(ox - candidateX) <= 0.001f &&
+              std::abs(oy - candidateY) <= 0.001f && std::abs(oz - candidateZ) <= 0.001f) {
+            candidateX = ox; candidateY = oy; candidateZ = oz;
+            confirmed = true;
+            break;
+          }
+          candidateX = ox; candidateY = oy; candidateZ = oz;
+          haveCandidate = true;
         }
-        const bool same = std::abs(now.x - state.trayNativeCandidateX) <= 0.001f &&
-                          std::abs(now.y - state.trayNativeCandidateY) <= 0.001f &&
-                          std::abs(now.z - state.trayNativeCandidateZ) <= 0.001f;
-        if (!same) {
-          state.trayNativeCandidateX = now.x;
-          state.trayNativeCandidateY = now.y;
-          state.trayNativeCandidateZ = now.z;
-          wchar_t line[256];
-          swprintf_s(line, L"tray-host-native: observation=(%.2f,%.2f,%.2f) stable=0 changed",
-                     static_cast<double>(now.x), static_cast<double>(now.y),
-                     static_cast<double>(now.z));
-          AppendTextTrace(line);
-          return false;
-        }
-        state.nativeTrayTranslationX = now.x;
-        state.nativeTrayTranslationY = now.y;
-        state.nativeTrayTranslationZ = now.z;
-        state.trayNativeCandidatePending = false;
+        state.nativeTrayTranslationX = candidateX;
+        state.nativeTrayTranslationY = candidateY;
+        state.nativeTrayTranslationZ = candidateZ;
+        state.trayNativeStable = confirmed;
         state.trayNativeCaptured = true;
-        wchar_t line[256];
-        swprintf_s(line, L"tray-host-native: captured Translation=(%.2f,%.2f,%.2f) stable=1",
-                   static_cast<double>(now.x), static_cast<double>(now.y),
-                   static_cast<double>(now.z));
+        wchar_t line[288];
+        swprintf_s(line, L"tray-host-native: captured Translation=(%.2f,%.2f,%.2f) stable=%d samples=%d",
+                   static_cast<double>(candidateX), static_cast<double>(candidateY),
+                   static_cast<double>(candidateZ), confirmed ? 1 : 0, samples);
         AppendTextTrace(line);
       } catch (winrt::hresult_error const& e) {
         wchar_t line[192];
         swprintf_s(line, L"tray-host-native: read failed hr=0x%08X stable=0 no-throw",
                    static_cast<unsigned>(e.code().value));
         AppendTextTrace(line);
-        return false;
       } catch (...) {
         AppendTextTrace(L"tray-host-native: read exception stable=0 no-throw");
-        return false;
       }
-      // R27 pure audit of the original Y; X restoration below is separate horizontal cleanup.
       const float nativeY = state.nativeTrayTranslationY;
       RecordUndo(L"v-align.tray.host.translation", [nativeY] {
         wchar_t line[192];
@@ -6732,7 +6719,7 @@ void RestoreTrayHostTranslationXOnUiThread() {
         AppendTextTrace(L"unload-clean: tray.host TranslationX restore outcome=skip reason=host-expired");
         continue;
       }
-      if (!state.trayNativeCaptured) {
+      if (!state.trayNativeCaptured || !state.trayNativeStable) {
         AppendTextTrace(L"unload-clean: tray.host TranslationX restore outcome=skip reason=native-not-confirmed");
         continue;
       }
