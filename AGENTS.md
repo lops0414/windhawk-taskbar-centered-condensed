@@ -171,6 +171,14 @@ python tools/clean_dotlogs.py tmp/assembled-mod-used.cpp tmp/assembled-mod-used-
   `git commit` 触发（临时克隆/隔离目录，不污染真实历史）；操作细节见
   [`docs/pre-commit-gate.md`](docs/pre-commit-gate.md)。
 
+- **R30 最大化应用窗口底边与 dock 上下等距，且间距由 `TaskbarOffsetY` 动态推导**（2026-12-18 用户紧急指令及纠正）：
+  - 定义（同屏实测 dip）：`maxBottom` = 最大化 app 窗口**可见**底边（用 DWM extended frame bounds，并以 DPI-aware 像素一致核实，排除不可见阴影/边框）；`pillTop`/`pillBottom` = dock 药丸实际可见上/下边界（边界约定：最后可见行+1，物理像素÷缩放为 dip）；`screenBottom` = 该屏画面下边界。
+  - `gapTop = pillTop − maxBottom`；`gapBottom = screenBottom − pillBottom`；`delta = |gapTop − gapBottom|`。
+  - **唯一目标公式**：`expectedGap = targetGap = 2 × |TaskbarOffsetY|`（dip）。`TaskbarOffsetY` 取**当前生效设置**（`g_settings.userDefinedTaskbarOffsetY` 内部为 `−abs(offsetY)` 时还原正数；`FlatTaskbarBottomCorners`/`FullWidthTaskbarBackground`/卸载忽略时为0）。本机默认6→expectedGap 12；实测 offset4→pill移到902..952、gapTop=gapBottom=8；offset6→898..948、12。**禁止任何写死的 gap 数字（6/12/24等）或固定像素补偿**；实现必须由该设置与实测 pill/screen 边界动态推导 `desiredMaxBottom = pillTop − expectedGap`。
+  - 判据（保留两位小数，禁止先取整）：`gapTop > 0`（真实隔开，不贴不叠）；`delta ≤ 1 dip`；且 `|gapTop − expectedGap| ≤ 1 dip`、`|gapBottom − expectedGap| ≤ 1 dip`。任一不满足或测量缺失=FAIL。最大化窗可见内容不得触/盖 dock；非最大化窗不误移；不得改药丸/图标尺寸、z序/裁剪/假遮罩、硬编码间隙。
+  - 机制最小实现：标准 AppBar 只预留工作区，让系统/应用自行计算最大化 bounds；不得直接伪造或覆盖最小化状态。必须处理最大化/还原/重复最大化、不同真实最大化 app；本机只有主屏3072×1920@200%，多显示器/其他分辨率未实测须如实标未验证。卸载或停用必须 `ABM_REMOVE` 恢复原生工作区（无额外预留时原生 work bottom 1796）。
+  - 验收门禁可执行可复算：mod trace `dock-gap: … maxBottom=… pillTop=… pillBottom=… screenBottom=… gapTop=… gapBottom=… delta=… offsetY=… expectedGap=… result=OK|FAIL`（墙钟前缀）和/或 `python tools/check_dock_gap.py --trace … | --json … | --offset-y … --max-bottom … --pill-top … --pill-bottom … --screen-bottom …`，输出同名字段；PASS exit0，`gapTop≤0`、`delta>1`、`|gap−expectedGap|>1` 或测缺失均 FAIL exit非0。`--selftest` 必须覆盖合法等距+匹配 expected、相接、不等距、硬编码错误常量/offset不匹配、至少两个不同 offset（4/8 动态 expected8/16）与缺测。须真机改 `TaskbarOffsetY` 至少两次（如6→4→恢复6）验证窗口间距/门禁随设置联动，不改 TaskbarHeight/图标尺寸。
+
 ---
 
 ## 3. 生成器里的正则：允许什么、禁止什么
@@ -190,7 +198,8 @@ python tools/clean_dotlogs.py tmp/assembled-mod-used.cpp tmp/assembled-mod-used-
 4. `python tools/check_hardcoded_geometry.py` → `NO HARDCODED GEOMETRY`；
 5. `git status` 里不能出现「改了 `.wh.cpp` 却没重建 patch」；
 6. 布局 / 命中 / 动效类改动附 MCP `uwpspy` 读数与录屏证据（R23），最终以 Windhawk「编译 Mod」+ 实机运行为准；
-7. `python tools/check_assembled.py` 只是文本诊断（`TEXT-DIFFERS` 正常），**不是**验收标准。
+7. `python tools/check_assembled.py` 只是文本诊断（`TEXT-DIFFERS` 正常），**不是**验收标准；
+8. R30：`python tools/check_dock_gap.py --selftest` 全绿；真实最大化 app 的 DPI-aware 截图+Win32/DWM visible rect+uwpspy/trace+`dock-gap:`/`check_dock_gap.py` PASS（exit0），并在真机切换 `TaskbarOffsetY` 至少两次证明 gap 与 expectedGap 联动；任何 gapTop≤0、等距/expected 超1dip 或测量缺失即 FAIL，不得验收。卸载/停用后工作区恢复原生值。
 
 ---
 
