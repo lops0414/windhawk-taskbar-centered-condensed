@@ -109,7 +109,7 @@ LRESULT CALLBACK DockGapAppBarProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
 
 void PublishDockGapReservation(HWND taskbarWnd, double scale, double pillTopDip,
                                double pillBottomDip) {
-  if (g_PartialMode || g_unloading || g_backgroundWorkersTerminal.load() || !taskbarWnd || !(scale > 0.01)) return;
+  if (g_PartialMode || g_unloading || !taskbarWnd || !(scale > 0.01)) return;
   HMONITOR monitor = MonitorFromWindow(taskbarWnd, MONITOR_DEFAULTTONEAREST);
   MONITORINFO info{sizeof(info)};
   if (!GetMonitorInfoW(monitor, &info)) return;
@@ -491,6 +491,13 @@ bool ApplyTrayHostTranslation(TaskbarState& state, FrameworkElement const& host,
       state.nativeTrayTranslationY = native.y;
       state.nativeTrayTranslationZ = native.z;
       state.trayNativeCaptured = true;
+      {
+        wchar_t line[256];
+        swprintf_s(line, L"tray-host-native: captured Translation=(%.2f,%.2f,%.2f)",
+                   static_cast<double>(native.x), static_cast<double>(native.y),
+                   static_cast<double>(native.z));
+        AppendTextTrace(line);
+      }
       // R27: the host Translation is one of the tray's two vertical carriers. Record its original
       // value before the first write so unload puts it back, and leave a line when it does.
       RecordUndo(L"v-align.tray.host.translation", [native] {
@@ -622,18 +629,16 @@ void RememberUiDispatcherQueue() {
 // Replays the log on the XAML thread and waits for it, because the caller is about to let the DLL
 // be unmapped.
 void RunUndoLogOnUiThread() {
-  if (!g_uiDispatcherQueue) {
+  if (OnUiThread() || !g_uiDispatcherQueue) {
     RunUndoLog();
     return;
   }
   struct Sync {
     std::binary_semaphore done{0};
-    bool ran = false;
   };
   auto sync = std::make_shared<Sync>();
   bool queued = g_uiDispatcherQueue.TryEnqueue([sync] {
     RunUndoLog();
-    sync->ran = true;
     sync->done.release();
   });
   if (!queued) {
@@ -641,9 +646,10 @@ void RunUndoLogOnUiThread() {
     RunUndoLog();
     return;
   }
-  if (!sync->done.try_acquire_for(std::chrono::milliseconds(1500))) {
-    AppendTextTrace(L"undo-log: XAML thread did not answer in 1500 ms");
-  }
+  // No timeout: returning before the XAML task finishes would let Windhawk unmap this DLL while
+  // its event-handler/delegate code is still queued or running. The caller keeps the module alive.
+  sync->done.acquire();
+  AppendTextTrace(L"undo-log: XAML task completed");
 }
 
 void RunUndoLog() {
@@ -739,7 +745,10 @@ void AppendTextTrace(PCWSTR text) {
                               vAlignTrace ||
                               wcsncmp(text, L"v-align-reassert:", 17) == 0 ||
                               wcsncmp(text, L"trayY:", 6) == 0 || wcsncmp(text, L"trayY-assert:", 13) == 0 ||
-                              wcsncmp(text, L"dock-gap:", 9) == 0 || wcsncmp(text, L"dock-gap-worker:", 16) == 0;
+                              wcsncmp(text, L"dock-gap:", 9) == 0 || wcsncmp(text, L"dock-gap-worker:", 16) == 0 ||
+                              wcsncmp(text, L"unload:", 7) == 0 || wcsncmp(text, L"unload-clean:", 13) == 0 ||
+                              wcsncmp(text, L"undo-log:", 9) == 0 || wcsncmp(text, L"undo-carrier:", 13) == 0 ||
+                              wcsncmp(text, L"uninit:", 7) == 0;
   if (needsWallClock) {
     wchar_t stamped[1024];
     swprintf_s(stamped, L"[wall=%lld] %s", static_cast<long long>(WallClockMs()), text);
@@ -881,6 +890,9 @@ DWORD WINAPI DockEdgePipeThread(LPVOID) {
       }
     }
     g_pipeServerHandle = pipe;
+    // PIPE_NOWAIT makes waiting for a client a bounded poll. The old blocking accept raced a
+    // single CancelSynchronousIo at unload and could block forever after the cancellation landed
+    // before ConnectNamedPipe entered the kernel. This loop always reaches the running check.
     bool connected = false;
     while (g_pipeServerRunning.load()) {
       if (ConnectNamedPipe(pipe, nullptr)) {
@@ -978,6 +990,7 @@ void StartFlyoutWorker() {
 void StartDockEdgePipeServer() {
   if (g_unloading || g_backgroundWorkersTerminal.load()) return;
   if (g_pipeServerRunning.exchange(true)) return;
+  // A plain worker thread: it never touches XAML, it only serves a number.
   if (g_dockEdgePipeServerThread.joinable()) g_dockEdgePipeServerThread.join();
   g_dockEdgePipeServerThread = std::thread([] { DockEdgePipeThread(nullptr); });
 }
@@ -986,7 +999,9 @@ void StopFlyoutServicesForUnload() {
   g_flyoutWorkerRunning = false;
   if (g_flyoutWorkerThread.joinable()) g_flyoutWorkerThread.join();
   g_pipeServerRunning = false;
-  if (g_dockEdgePipeServerThread.joinable()) g_dockEdgePipeServerThread.join();
+  if (g_dockEdgePipeServerThread.joinable()) {
+    g_dockEdgePipeServerThread.join();
+  }
   AppendTextTrace(L"unload-clean: flyout worker and pipe server joined");
 }
 
@@ -1098,6 +1113,7 @@ struct Scheduler {
   };
 
   winrt::Windows::System::DispatcherQueueTimer timer{nullptr};
+  winrt::event_token tickToken{};
   std::vector<Waiter> waiters;
   bool ticking = false;
 
@@ -1108,7 +1124,7 @@ struct Scheduler {
     timer = queue.CreateTimer();
     timer.Interval(std::chrono::milliseconds(16));
     timer.IsRepeating(true);
-    timer.Tick([this](auto const&, auto const&) { tick(); });
+    tickToken = timer.Tick([this](auto const&, auto const&) { tick(); });
     timer.Start();
     return true;
   }
@@ -1150,6 +1166,8 @@ struct Scheduler {
   void stop() {
     if (timer) {
       timer.Stop();
+      if (tickToken) timer.Tick(tickToken);
+      tickToken = {};
       timer = nullptr;
     }
     waiters.clear();
@@ -2341,10 +2359,21 @@ void EnsureLayoutProbe(FrameworkElement const& root, FrameworkElement const& sta
 
 void DetachLayoutProbe() {
   if (g_layoutUpdatedAttached) {
-    if (auto root = g_probeRoot.get()) {
-      root.LayoutUpdated(g_layoutUpdatedToken);
+    try {
+      if (auto root = g_probeRoot.get()) {
+        if (g_layoutUpdatedToken) root.LayoutUpdated(g_layoutUpdatedToken);
+      }
+      g_layoutUpdatedToken = {};
+      g_layoutUpdatedAttached = false;
+      AppendTextTrace(L"unload-clean: root.LayoutUpdated unsubscribed");
+    } catch (winrt::hresult_error const& e) {
+      wchar_t line[192];
+      swprintf_s(line, L"unload-clean: root.LayoutUpdated detach hr=0x%08X",
+                 static_cast<unsigned>(e.code().value));
+      AppendTextTrace(line);
+      g_layoutUpdatedToken = {};
+      g_layoutUpdatedAttached = false;
     }
-    g_layoutUpdatedAttached = false;
   }
   g_probeRoot = {};
   g_probeStart = {};
@@ -2361,8 +2390,16 @@ void EnsureRenderTicker() {
 
 void StopRenderTicker() {
   if (!g_renderTickerAttached) return;
-  if (g_renderToken) {
-    winrt::Windows::UI::Xaml::Media::CompositionTarget::Rendering(g_renderToken);
+  try {
+    if (g_renderToken) {
+      winrt::Windows::UI::Xaml::Media::CompositionTarget::Rendering(g_renderToken);
+    }
+    if (g_unloading) AppendTextTrace(L"unload-clean: CompositionTarget.Rendering unsubscribed");
+  } catch (winrt::hresult_error const& e) {
+    wchar_t line[192];
+    swprintf_s(line, L"unload-clean: Rendering detach hr=0x%08X",
+               static_cast<unsigned>(e.code().value));
+    AppendTextTrace(line);
   }
   g_renderToken = {};
   g_renderTickerAttached = false;
@@ -2385,6 +2422,7 @@ constexpr int kFollowTickMs = 15;
 constexpr int kFollowSettleMs = 120;
 
 winrt::Windows::System::DispatcherQueueTimer g_followTimer{nullptr};
+winrt::event_token g_followTimerTickToken{};
 bool g_followActive{false};
 int64_t g_followLastChangeMs{0};
 double g_followLastWidth{0.0};
@@ -2404,7 +2442,7 @@ void EnsureFollowTimer() {
   g_followTimer = queue.CreateTimer();
   g_followTimer.Interval(std::chrono::milliseconds(kFollowTickMs));
   g_followTimer.IsRepeating(true);
-  g_followTimer.Tick([](winrt::Windows::System::DispatcherQueueTimer const&,
+  g_followTimerTickToken = g_followTimer.Tick([](winrt::Windows::System::DispatcherQueueTimer const&,
                         winrt::Windows::Foundation::IInspectable const&) {
     if (!g_followActive) {
       if (g_followTimer) g_followTimer.Stop();
@@ -3040,6 +3078,8 @@ void DumpXamlTreeIfRequested(FrameworkElement const& root,
 // exists and they stop themselves.
 winrt::Windows::System::DispatcherQueueTimer g_delayedDumpTimer{nullptr};
 winrt::Windows::System::DispatcherQueueTimer g_transitionDumpTimer{nullptr};
+winrt::event_token g_delayedDumpTickToken{};
+winrt::event_token g_transitionDumpTickToken{};
 int g_dumpSequence = 0;
 bool g_dumpFileOpen = false;
 
@@ -3060,13 +3100,18 @@ void ScheduleDumpAfter(FrameworkElement const& root, int delayMs, std::wstring h
   }
   winrt::Windows::System::DispatcherQueueTimer* slot =
       deleteMarkerAfter ? &g_delayedDumpTimer : &g_transitionDumpTimer;
+  winrt::event_token* token =
+      deleteMarkerAfter ? &g_delayedDumpTickToken : &g_transitionDumpTickToken;
   if (*slot) {
     (*slot).Stop();
+    if (*token) (*slot).Tick(*token);
+    *token = {};
+    *slot = nullptr;
   }
   *slot = queue.CreateTimer();
   (*slot).Interval(std::chrono::milliseconds(delayMs));
   (*slot).IsRepeating(false);
-  (*slot).Tick([root, header, deleteMarkerAfter](
+  *token = (*slot).Tick([root, header, deleteMarkerAfter](
                    winrt::Windows::System::DispatcherQueueTimer const&,
                    winrt::Windows::Foundation::IInspectable const&) {
     DumpXamlTreeIfRequested(root, header, true, true);
@@ -4958,6 +5003,8 @@ void ApplySettings(HWND hTaskbarWnd) {
 // Dropping %TEMP%\windock-force-apply asks for exactly one such apply; nothing about it changes
 // geometry. The watcher only exists to notice the file - the apply itself still runs on the taskbar
 // thread through the normal path.
+std::atomic<bool> g_startupRetryStop{false};
+std::thread g_startupRetryThread;
 std::atomic<bool> g_forceApplyWatcherStop{false};
 std::thread g_forceApplyWatcher;
 
@@ -4988,8 +5035,6 @@ void StopForceApplyWatcher() {
     g_forceApplyWatcher.join();
   }
 }
-std::atomic<bool> g_startupRetryStop{false};
-std::thread g_startupRetryThread;
 void RefreshSettings() {
   g_invalidateDimensions = true;
   Wh_ModSettingsChangedTBIconSize();
@@ -6180,8 +6225,87 @@ BOOL Wh_ModInit() {
   }
   return TRUE;
 }
+void StopDetachUiTimer(winrt::Windows::System::DispatcherQueueTimer& timer,
+                       winrt::event_token& token, PCWSTR name) {
+  if (!timer) return;
+  try {
+    timer.Stop();
+    if (token) timer.Tick(token);
+    token = {};
+    timer = nullptr;
+    wchar_t line[128];
+    swprintf_s(line, L"unload-clean: timer %s stopped and Tick detached", name);
+    AppendTextTrace(line);
+  } catch (winrt::hresult_error const& e) {
+    token = {};
+    timer = nullptr;
+    wchar_t line[160];
+    swprintf_s(line, L"unload-clean: timer %s detach hr=0x%08X", name,
+               static_cast<unsigned>(e.code().value));
+    AppendTextTrace(line);
+  }
+}
+
+// Runs on the taskbar's XAML thread. Every delegate below points into this DLL, so each publisher
+// must drop it before the module can be unmapped.
+void CleanupXamlBindingsOnUiThread() {
+  g_followActive = false;
+  StopDetachUiTimer(g_followTimer, g_followTimerTickToken, L"follow");
+  StopDetachUiTimer(g_delayedDumpTimer, g_delayedDumpTickToken, L"delayedDump");
+  StopDetachUiTimer(g_transitionDumpTimer, g_transitionDumpTickToken, L"transitionDump");
+  StopRenderTicker();
+  DetachLayoutProbe();
+  UnbindTrayFrameCentered();
+  CleanupDebounce();
+  coro::scheduler().stop();
+  AppendTextTrace(L"unload-clean: XAML bindings and timers complete");
+}
+
+void RestoreTrayHostTranslationXOnUiThread() {
+  for (auto& entry : g_taskbarStates) {
+    auto& state = entry.second;
+    auto host = state.translatedTrayHost.get();
+    if (!host) continue;
+    auto value = host.Translation();
+    if (value.x == state.appliedTrayTranslationX) {
+      value.x = state.nativeTrayTranslationX;
+      host.Translation(value);
+      const auto verified = host.Translation();
+      wchar_t line[288];
+      swprintf_s(line,
+                 L"unload-clean: tray.host TranslationX restored wrote=(%.2f,%.2f,%.2f) "
+                 L"verified=(%.2f,%.2f,%.2f)",
+                 static_cast<double>(value.x), static_cast<double>(value.y),
+                 static_cast<double>(value.z), static_cast<double>(verified.x),
+                 static_cast<double>(verified.y), static_cast<double>(verified.z));
+      AppendTextTrace(line);
+    } else {
+      wchar_t line[224];
+      swprintf_s(line,
+                 L"unload-clean: tray.host TranslationX restore skipped current=%.2f applied=%.2f",
+                 static_cast<double>(value.x), static_cast<double>(state.appliedTrayTranslationX));
+      AppendTextTrace(line);
+    }
+  }
+}
+void ReleaseUiOwnedReferencesOnUiThread() {
+  RestoreTrayHostTranslationXOnUiThread();
+  g_probeRoot = {};
+  g_probeStart = {};
+  g_taskbarStates.clear();
+  g_lastRoundedRect = nullptr;
+  g_lastBackgroundShape = nullptr;
+  g_lastXamlRootContent = {};
+  g_uiDispatcherQueue = nullptr;
+  g_uiTaskbarHwnd = nullptr;
+  g_uiThreadId = 0;
+  AppendTextTrace(L"unload-clean: UI-owned WinRT references released");
+}
+
 void StopBackgroundWorkersForUnload() {
   g_backgroundWorkersTerminal = true;
+  // Drain any ApplyStyle/hook already executing on the XAML thread before joining its producers,
+  // so none can pass a stale start guard and respawn a worker after our join.
   if (!g_PartialMode && g_uiTaskbarHwnd && IsWindow(g_uiTaskbarHwnd)) {
     RunFromWindowThread(g_uiTaskbarHwnd, [](void*) {}, nullptr);
     AppendTextTrace(L"unload-clean: in-flight XAML work drained before joins");
@@ -6194,6 +6318,7 @@ void StopBackgroundWorkersForUnload() {
   StopDockGapAppBar();
   AppendTextTrace(L"unload-clean: background workers stopped and joined");
 }
+
 void Wh_ModAfterInit() {
   StartForceApplyWatcher();
   StartDockGapAppBar();
@@ -6240,83 +6365,86 @@ void Wh_ModAfterInit() {
   });
 }
 void Wh_ModBeforeUninit() {
-  // Logged before anything else: the restore pass below touches XAML and can throw, and a throw
-  // used to skip the undo log entirely - which is why unloading produced no trace at all.
   AppendTextTrace(L"unload: begin");
+  // Stop every background producer before touching XAML. These joins are prompt: the watcher and
+  // reset helper sleep in short slices, the startup retry polls a stop flag, and the named-pipe
+  // accept is cancelled on its owning thread.
   StopBackgroundWorkersForUnload();
-  // The single clock must stop before anything starts tearing the tree down: a frame callback that
-  // runs against half-restored visuals is exactly what a partial unload cannot survive.
-  StopRenderTicker();
-  DetachLayoutProbe();
-  UnbindTrayFrameCentered();
-  for (auto& entry : g_taskbarStates) entry.second.rigActive = false;
   if (g_PartialMode) {
     AppendTextTrace(L"unload: partial mode");
-    SyncControlCenterWindowPosition(true);
-    SyncNotificationCenterWindowPosition(true);
+    try {
+      SyncControlCenterWindowPosition(true);
+      SyncNotificationCenterWindowPosition(true);
+    } catch (...) {
+      AppendTextTrace(L"unload: partial restore pass threw");
+    }
+    try {
+      CleanupDebounce();
+      coro::scheduler().stop();
+      AppendTextTrace(L"unload-clean: partial timers stopped");
+    } catch (...) {
+      AppendTextTrace(L"unload-clean: partial timer cleanup threw");
+    }
     AppendTextTrace(L"unload: partial mode done");
     return;
   }
   g_unloading = true;
+  for (auto& entry : g_taskbarStates) entry.second.rigActive = false;
+  // Detach every XAML delegate synchronously on the XAML thread. RunFromWindowThread uses
+  // SendMessage, so this call returns only after the UI thread has finished the cleanup proc.
+  HWND uiWindow = g_uiTaskbarHwnd;
+  bool cleanedOnUi = false;
+  if (uiWindow) {
+    cleanedOnUi = RunFromWindowThread(
+        uiWindow, [](void*) { CleanupXamlBindingsOnUiThread(); }, nullptr);
+  }
+  AppendTextTrace(cleanedOnUi ? L"unload-clean: synchronous XAML cleanup returned"
+                              : L"unload-clean: no live XAML window; delegate cleanup skipped");
   try {
     Wh_ModBeforeUninitTBIconSize();
     Wh_ModBeforeUninitStartButtonPosition();
     SyncControlCenterWindowPosition(true);
     SyncNotificationCenterWindowPosition(true);
-    // The "apply defaults" pass is only the fallback for state the undo log never captured: it
-    // runs a full ApplyStyle, which rebuilds parts of the visual tree and detaches the elements the
-    // log holds - that is why 23 of 26 entries failed with "element gone" when it ran first. With a
-    // populated log the recorded originals are the better answer, so the pass is skipped.
-    // Always run the defaults pass: it walks the live tree, which is the only way to reach the
-    // per-button properties (those elements are recreated during normal operation, so a captured
-    // reference is dead by unload time). The undo log then puts the long-lived elements - the
-    // frames, the repeater, the strokes, the background visual and the composition offsets - back
-    // to the values they actually had.
-    RefreshSettings();
-    HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
-    if (hTaskbarWnd) {
-      ApplySettings(hTaskbarWnd);
-    }
   } catch (...) {
-    // A failure here must not cost us the undo log: the shell state is what matters.
     AppendTextTrace(L"unload: restore pass threw");
   }
-  // Then replay everything the mod changed, newest first, so the shell gets its own values
-  // back rather than the defaults the unloading pass above applies.
+  // During unload the shell is tearing its tree down: do not run RefreshSettings/full
+  // ApplySettings defaults here (it rebuilds XAML and can wake follow/animation paths). Captured
+  // undo entries are restored on the XAML thread in reverse order.
   RunUndoLogOnUiThread();
+  if (uiWindow && IsWindow(uiWindow)) {
+    const bool released = RunFromWindowThread(
+        uiWindow, [](void*) { ReleaseUiOwnedReferencesOnUiThread(); }, nullptr);
+    AppendTextTrace(released ? L"unload-clean: final UI reference barrier returned"
+                             : L"unload-clean: final UI reference release failed");
+  } else {
+    AppendTextTrace(L"unload-clean: no live XAML window for final reference release");
+  }
   AppendTextTrace(L"unload: done");
 }
 void Wh_ModUninit() {
   AppendTextTrace(L"uninit: begin");
-  StopForceApplyWatcher();
-  StopDockGapAppBar();
-  if (g_PartialMode) {
+  if (!g_PartialMode) {
+    Wh_ModUninitTBIconSize();
+    Wh_ModUninitStartButtonPosition();
+    ResetModRestoreState();
+    ResetGlobalVars();
+  } else {
     AppendTextTrace(L"uninit: partial mode");
-    return;
   }
-  Wh_ModUninitTBIconSize();
-  Wh_ModUninitStartButtonPosition();
-  ResetModRestoreState();
-  ResetGlobalVars();
+  // These are idempotent for explorer (already stopped on the XAML thread) and are the common
+  // teardown for partial mode, which has no taskbar XAML undo but still owns these callbacks.
   CleanupDebounce();
-  // Stop serving the dock edge: the thread would otherwise keep running after the DLL is
-  // gone. Closing the handle unblocks a pending ConnectNamedPipe.
-  g_flyoutWorkerRunning = false;
-  g_pipeServerRunning = false;
+  coro::scheduler().stop();
   if (g_pipeServerHandle) {
-    DisconnectNamedPipe(g_pipeServerHandle);
     g_pipeServerHandle = nullptr;
   }
-  // Remove the subclass we installed on the flyout window; it points at code in this module.
   if (g_flyoutSubclassedWnd) {
     RemoveWindowSubclass(g_flyoutSubclassedWnd, FlyoutEdgeSubclassProc, 1);
     g_flyoutSubclassedWnd = nullptr;
+    AppendTextTrace(L"unload-clean: flyout subclass removed");
   }
-  // Stop the coroutine ticker before the DLL goes away: a pending tick after unload
-  // would resume a coroutine whose frame lives in this module.
-  coro::scheduler().stop();
-  // The logger's worker thread lives in this module: stop it before the DLL is unmapped, after
-  // everything that might still log has finished.
+  AppendTextTrace(L"unload-clean: common teardown reached logger shutdown");
   utils::log_shutdown();
   Wh_Log(L"... detached");
 }
