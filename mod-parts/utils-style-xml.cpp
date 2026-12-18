@@ -80,3 +80,25 @@ void SetElementPropertyFromString(FrameworkElement obj, const std::wstring& type
 }
 void SetElementPropertyFromString(FrameworkElement obj, const std::wstring& type, const std::wstring& propertyName, const std::wstring& propertyValue) {
   return SetElementPropertyFromString(obj, type, propertyName, propertyValue, false); }
+
+bool ClearElementPropertyFromString(FrameworkElement obj, const std::wstring& type, const std::wstring& propertyName, bool isXamlValue) {
+  if (!obj) return false;
+  std::wstring outXamlResult;
+  try {
+    std::wstring xamlSetter = L"<Setter Property=\"";
+    xamlSetter += EscapeXmlAttribute(propertyName);
+    xamlSetter += L"\"";
+    if (isXamlValue) {
+      xamlSetter += L"><Setter.Value><SolidColorBrush Color=\"#00000000\"/></Setter.Value></Setter>";
+    } else {
+      xamlSetter += L" Value=\"0\"/>";
+    }
+    auto style = GetStyleFromXamlSetters(type, xamlSetter, outXamlResult);
+    if (style.Setters().Size() < 1) return false;
+    auto property = style.Setters().GetAt(0).as<Setter>().Property();
+    obj.ClearValue(property);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}

@@ -268,10 +268,10 @@ std::vector<std::pair<std::wstring, std::function<void()>>> g_undoLog;
 std::unordered_set<std::wstring> g_undoKeys;
 
 void RecordUndo(std::wstring key, std::function<void()> undo) {
-  if (!g_undoKeys.insert(std::move(key)).second) {
+  if (!g_undoKeys.insert(key).second) {
     return;  // already recorded: the original value is what matters
   }
-  g_undoLog.emplace_back(L"", std::move(undo));
+  g_undoLog.emplace_back(std::move(key), std::move(undo));
 }
 
 // Reads the current value once, records how to put it back, then writes the new one.
@@ -293,36 +293,46 @@ void RunOnce(std::wstring const& key, std::function<void()> apply, std::function
   apply();
 }
 
-// Records a visual's whole composition offset before the mod starts writing it, so unloading can
-// put the shell's own vector back. Used by the R27 vertical carriers (widget panel and cluster
-// repeater); the undo callback also leaves an explicit line in the trace for the unload audit.
-void RecordVisualOffsetVectorOnce(std::wstring const& key,
+std::wstring UndoKey(void const* element, PCWSTR property);
+
+// Records a visual's full composition offset before the first mod write. Restore the captured
+// vector on the owning XAML thread after the frame ticker has been detached.
+void RecordVisualOffsetVectorOnce(std::wstring const&,
                                   winrt::Windows::UI::Composition::Visual const& visual,
                                   PCWSTR traceLabel) {
   if (!visual) return;
   const auto original = visual.Offset();
-  RunOnce(key, [] {},
-          [original, traceLabel] {
-            // Pure audit entry: the vertical carriers already carry their original Y in this
-            // configuration, so unload must not touch XAML/composition at all. Any access from
-            // the unload tail crashed explorer in Windows.UI.Xaml.dll (measured twice).
-            wchar_t line[192];
-            swprintf_s(line, L"undo-carrier: %s compositionOffsetY=%.2f", traceLabel,
-                       static_cast<double>(original.y));
-            AppendTextTrace(line);
-          });
+  const std::wstring key = UndoKey(winrt::get_abi(visual), L"compositionOffset");
+  if (g_undoKeys.insert(key).second) {
+    g_undoLog.emplace_back(key, [visual, original, traceLabel] {
+      wchar_t line[240];
+      swprintf_s(line, L"undo-carrier: %s original=(%.2f,%.2f,%.2f) restore",
+                 traceLabel, static_cast<double>(original.x), static_cast<double>(original.y),
+                 static_cast<double>(original.z));
+      AppendTextTrace(line);
+      visual.StopAnimation(L"Offset");
+      visual.Offset(original);
+    });
+  }
 }
 
-// Records a visual's offset before the mod starts animating it, so unloading can put the
-// shell's own value back instead of assuming zero.
-void RecordVisualOffsetOnce(std::wstring const& key,
+// Records the real base composition offset before the first horizontal/vertical write.
+void RecordVisualOffsetOnce(std::wstring const&,
                             winrt::Windows::UI::Composition::Visual const& visual) {
   if (!visual) return;
-  RunOnce(key, [] {},
-          [visual] {
-            visual.StopAnimation(L"Offset");
-            visual.Offset({0.0f, 0.0f, 0.0f});
-          });
+  const auto original = visual.Offset();
+  const std::wstring key = UndoKey(winrt::get_abi(visual), L"compositionOffset");
+  if (g_undoKeys.insert(key).second) {
+    g_undoLog.emplace_back(key, [visual, original] {
+      wchar_t line[240];
+      swprintf_s(line, L"undo-carrier: visual=%p original=(%.2f,%.2f,%.2f) restore",
+                 winrt::get_abi(visual), static_cast<double>(original.x),
+                 static_cast<double>(original.y), static_cast<double>(original.z));
+      AppendTextTrace(line);
+      visual.StopAnimation(L"Offset");
+      visual.Offset(original);
+    });
+  }
 }
 
 // Per-element key for the undo log. The element's identity is its COM pointer, which is stable
@@ -331,6 +341,31 @@ std::wstring UndoKey(void const* element, PCWSTR property) {
   wchar_t buffer[96] = {};
   swprintf_s(buffer, L"%p.%s", element, property);
   return buffer;
+}
+
+// Registers a one-time native-default restore for a dependency property this mod sets.
+void ClearDpOnUndoOnce(winrt::Windows::UI::Xaml::FrameworkElement const& element,
+                       winrt::Windows::UI::Xaml::DependencyProperty const& property,
+                       PCWSTR label) {
+  if (!element || !property) return;
+  const std::wstring key = UndoKey(winrt::get_abi(element), label);
+  if (g_undoKeys.insert(key).second) {
+    g_undoLog.emplace_back(key, [element, property] { element.ClearValue(property); });
+  }
+}
+
+// Same for properties written through the reflection style setter (CornerRadius/Fill/etc.).
+void ClearStringOnUndoOnce(winrt::Windows::UI::Xaml::FrameworkElement const& element,
+                           std::wstring type, std::wstring property, bool isXamlValue) {
+  if (!element) return;
+  const std::wstring key = UndoKey(winrt::get_abi(element), property.c_str());
+  if (g_undoKeys.insert(key).second) {
+    g_undoLog.emplace_back(key, [element, type, property, isXamlValue] {
+      if (!ClearElementPropertyFromString(element, type, property, isXamlValue)) {
+        throw winrt::hresult_error(E_FAIL);
+      }
+    });
+  }
 }
 
 // Layout position of an element inside the XAML root, from summed ActualOffsets. Deliberately
@@ -582,8 +617,10 @@ bool ApplyTrayRenderShift(TaskbarState& state, FrameworkElement const& grid, flo
   if (!grid) return false;
   auto current = grid.RenderTransform();
   auto shift = current ? current.try_as<Media::TranslateTransform>() : nullptr;
+  Media::Transform originalTransform = current;
+  float originalX = 0.0f;
+  float originalY = 0.0f;
   if (!shift) {
-    Media::Transform previousTransform = current;
     if (current) {
       auto origin = current.TransformPoint({0, 0});
       auto unitX = current.TransformPoint({1, 0});
@@ -595,26 +632,30 @@ bool ApplyTrayRenderShift(TaskbarState& state, FrameworkElement const& grid, flo
         return false;
       }
     }
-    // An identity or null transform has effective translation Y = 0. Record that original value
-    // before installing a TranslateTransform; the undo writes only Y when it differs, so the
-    // native identity (the common zero case) is never touched from the unload path.
-    const float originalY = 0.0f;
-    RecordUndo(L"v-align.tray.grid.rendertransform", [originalY] {
-      wchar_t line[192];
-      swprintf_s(line, L"undo-carrier: tray.grid RenderTransformY=%.2f",
-                 static_cast<double>(originalY));
-      AppendTextTrace(line);
-    });
+    const std::wstring key = UndoKey(winrt::get_abi(grid), L"RenderTransform");
+    if (g_undoKeys.insert(key).second) {
+      g_undoLog.emplace_back(key, [grid, originalTransform] {
+        AppendTextTrace(L"undo-restore-detail: tray.grid RenderTransform -> native default (no local identity)");
+        grid.ClearValue(winrt::Windows::UI::Xaml::UIElement::RenderTransformProperty());
+      });
+    }
     shift = Media::TranslateTransform();
     grid.RenderTransform(shift);
   } else {
-    const float originalY = static_cast<float>(shift.Y());
-    RecordUndo(L"v-align.tray.grid.rendertransform", [originalY] {
-      wchar_t line[192];
-      swprintf_s(line, L"undo-carrier: tray.grid RenderTransformY=%.2f",
-                 static_cast<double>(originalY));
-      AppendTextTrace(line);
-    });
+    originalX = static_cast<float>(shift.X());
+    originalY = static_cast<float>(shift.Y());
+    const std::wstring key = UndoKey(winrt::get_abi(grid), L"RenderTransform");
+    if (g_undoKeys.insert(key).second) {
+      g_undoLog.emplace_back(key, [grid, shift, originalX, originalY] {
+        wchar_t line[224];
+        swprintf_s(line, L"undo-restore-detail: tray.grid TranslateTransform -> X=%.2f Y=%.2f",
+                   static_cast<double>(originalX), static_cast<double>(originalY));
+        AppendTextTrace(line);
+        shift.X(originalX);
+        shift.Y(originalY);
+        grid.RenderTransform(shift);
+      });
+    }
   }
   if (std::abs(shift.X() - x) > 0.001) shift.X(x);
   if (std::abs(shift.Y() - y) > 0.001) shift.Y(y);
@@ -808,30 +849,40 @@ void RunUndoLog() {
     AppendTextTrace(line);
   }
   int failed = 0;
+  int succeeded = 0;
   for (auto it = g_undoLog.rbegin(); it != g_undoLog.rend(); ++it) {
-    if (!it->second) {
-      continue;
-    }
-    // One bad entry must not abort the rest of the restore: by the time unload runs, some
-    // elements the log captured may already have been recreated by the shell.
+    const std::wstring label = it->first.empty() ? L"(anonymous)" : it->first;
+    if (!it->second) continue;
     try {
       it->second();
+      ++succeeded;
+      wchar_t line[240];
+      swprintf_s(line, L"undo-restore: key=%s outcome=OK", label.c_str());
+      AppendTextTrace(line);
     } catch (winrt::hresult_error const& error) {
-      failed++;
+      ++failed;
+      wchar_t line[320];
+      swprintf_s(line, L"undo-restore: key=%s outcome=FAIL hr=0x%08X no-throw continue",
+                 label.c_str(), static_cast<unsigned>(error.code().value));
+      AppendTextTrace(line);
       if (failed == 1) {
-        wchar_t line[160] = {};
-        swprintf_s(line, L"undo-log: first failure hr=0x%08X (%s)",
+        wchar_t detail[240];
+        swprintf_s(detail, L"undo-log: first failure hr=0x%08X (%s)",
                    static_cast<unsigned>(error.code().value), error.message().c_str());
-        AppendTextTrace(line);
+        AppendTextTrace(detail);
       }
     } catch (...) {
-      failed++;
+      ++failed;
+      wchar_t line[280];
+      swprintf_s(line, L"undo-restore: key=%s outcome=FAIL exception no-throw continue",
+                 label.c_str());
+      AppendTextTrace(line);
     }
   }
-  if (failed) {
-    wchar_t line[128] = {};
-    swprintf_s(line, L"undo-log: %d entr%s failed (element gone)", failed,
-               failed == 1 ? L"y" : L"ies");
+  {
+    wchar_t line[160];
+    swprintf_s(line, L"undo-log: restored=%d failed=%d total=%zu", succeeded, failed,
+               g_undoLog.size());
     AppendTextTrace(line);
   }
   g_undoLog.clear();
@@ -1761,6 +1812,16 @@ void SetDividerForElement(FrameworkElement const& element, float const& panelHei
   if (!compositor) return;
   auto shapeVisual = compositor.CreateShapeVisual();
   if (!shapeVisual) return;
+  const std::wstring dividerKey = UndoKey(winrt::get_abi(element), L"dividerChildVisual");
+  if (g_undoKeys.insert(dividerKey).second) {
+    auto originalChild = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::
+        GetElementChildVisual(element);
+    g_undoLog.emplace_back(dividerKey, [element, originalChild] {
+      AppendTextTrace(L"undo-restore-detail: divider child visual -> original object");
+      winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::
+          SetElementChildVisual(element, originalChild);
+    });
+  }
   dividerVisible = dividerVisible && !g_unloading;
   if (dividerVisible) {
     auto lineGeometry = compositor.CreateLineGeometry();
@@ -1809,16 +1870,19 @@ void ChangeControlCenterIconSize(FrameworkElement const& systemTrayFrameGrid) {
               if (!ContainerGridInner) continue;
               if (auto Layer = FindChildByName(ContainerGridInner, L"Underlay")) {
                 if (auto InnerTextBlock = FindChildByName(Layer, L"InnerTextBlock")) {
+                  ClearStringOnUndoOnce(InnerTextBlock, L"Windows.UI.Xaml.Controls.TextBlock", L"FontSize", false);
                   SetElementPropertyFromString(InnerTextBlock, L"Windows.UI.Xaml.Controls.TextBlock", L"FontSize", userDefinedTrayIconSizeStr);
                 }
               }
               if (auto Layer = FindChildByName(ContainerGridInner, L"Base")) {
                 if (auto InnerTextBlock = FindChildByName(Layer, L"InnerTextBlock")) {
+                  ClearStringOnUndoOnce(InnerTextBlock, L"Windows.UI.Xaml.Controls.TextBlock", L"FontSize", false);
                   SetElementPropertyFromString(InnerTextBlock, L"Windows.UI.Xaml.Controls.TextBlock", L"FontSize", userDefinedTrayIconSizeStr);
                 }
               }
               if (auto Layer = FindChildByName(ContainerGridInner, L"AccentOverlay")) {
                 if (auto InnerTextBlock = FindChildByName(Layer, L"InnerTextBlock")) {
+                  ClearStringOnUndoOnce(InnerTextBlock, L"Windows.UI.Xaml.Controls.TextBlock", L"FontSize", false);
                   SetElementPropertyFromString(InnerTextBlock, L"Windows.UI.Xaml.Controls.TextBlock", L"FontSize", userDefinedTrayIconSizeStr);
                 }
               }
@@ -1853,6 +1917,11 @@ void ProcessStackPanelChildren(FrameworkElement const& stackPanel, float const& 
     auto imageCtrl = image.try_as<winrt::Windows::UI::Xaml::Controls::Image>();
     if (!imageCtrl) continue;
     if (g_settings.userDefinedStyleTrayArea) {
+      ClearDpOnUndoOnce(child, winrt::Windows::UI::Xaml::FrameworkElement::WidthProperty(), L"Width");
+      ClearDpOnUndoOnce(child, winrt::Windows::UI::Xaml::FrameworkElement::HeightProperty(), L"Height");
+      ClearStringOnUndoOnce(containerGrid, L"Windows.UI.Xaml.Controls.Grid", L"CornerRadius", false);
+      ClearDpOnUndoOnce(imageCtrl, winrt::Windows::UI::Xaml::FrameworkElement::WidthProperty(), L"Width");
+      ClearDpOnUndoOnce(imageCtrl, winrt::Windows::UI::Xaml::FrameworkElement::HeightProperty(), L"Height");
       child.Width(g_settings.userDefinedTrayButtonSize);
       child.Height(g_settings.userDefinedTaskbarHeight);
       SetElementPropertyFromString(containerGrid, L"Windows.UI.Xaml.Controls.Grid", L"CornerRadius", userDefinedTaskButtonCornerRadius);
@@ -1865,10 +1934,23 @@ void StyleNativeDividerElement(winrt::Windows::UI::Xaml::FrameworkElement const&
   if (!element) return;
   using namespace winrt::Windows::UI::Xaml::Hosting;
   using namespace winrt::Windows::Foundation::Numerics;
+  ClearDpOnUndoOnce(element, winrt::Windows::UI::Xaml::UIElement::OpacityProperty(), L"Opacity");
+  ClearDpOnUndoOnce(element, winrt::Windows::UI::Xaml::FrameworkElement::WidthProperty(), L"Width");
   element.Opacity(g_unloading ? 1.0f : std::min(1.0f, static_cast<float>(g_settings.userDefinedTaskbarBorderOpacity / 255.0f)));
   element.Width(std::max(0.0, g_settings.userDefinedAppsDividerThickness * 0.99));
   if (auto visual = ElementCompositionPreview::GetElementVisual(element)) {
     if (auto compositor = visual.Compositor()) {
+      const auto originalCenter = visual.CenterPoint();
+      const auto originalScale = visual.Scale();
+      const std::wstring key = UndoKey(winrt::get_abi(element), L"dividerCenterScale");
+      if (g_undoKeys.insert(key).second) {
+        g_undoLog.emplace_back(key, [visual, originalCenter, originalScale] {
+          visual.StopAnimation(L"CenterPoint");
+          visual.CenterPoint(originalCenter);
+          visual.StopAnimation(L"Scale");
+          visual.Scale(originalScale);
+        });
+      }
       visual.CenterPoint({0.0f, static_cast<float>(element.ActualHeight()) / 2.0f, 0.0f});
       visual.Scale({1.0f, g_unloading ? 1.0f : g_settings.userDefinedAppsDividerVerticalScale, 1.0f});
     }
@@ -1881,6 +1963,7 @@ void StyleNativeDividerElement(winrt::Windows::UI::Xaml::FrameworkElement const&
   }
   if (*hex == L'#') ++hex;
   std::wstring fillBrush = L"<SolidColorBrush Color=\"#" + std::wstring(hex) + L"\"/>";
+  ClearStringOnUndoOnce(element, L"Windows.UI.Xaml.Shapes.Rectangle", L"Fill", true);
   SetElementPropertyFromString(element, L"Windows.UI.Xaml.Shapes.Rectangle", L"Fill", fillBrush.c_str(), true);
   if (originalHex) {
     Wh_FreeStringSetting(originalHex);
@@ -2066,19 +2149,24 @@ double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount,
     const auto& child = item.child;
     const auto& rect = item.rect;
     const auto& className = item.className;
+    ClearStringOnUndoOnce(child, std::wstring(className.c_str()), L"CornerRadius", false);
     SetElementPropertyFromString(child, className.c_str(), L"CornerRadius",
                                  userDefinedTaskButtonCornerRadius);
     if (className == L"Taskbar.TaskListButton" ||
         className == L"Taskbar.ExperienceToggleButton" ||
         className == L"Taskbar.OverflowToggleButton") {
+      ClearDpOnUndoOnce(child, winrt::Windows::UI::Xaml::FrameworkElement::MinWidthProperty(), L"MinWidth");
       child.MinWidth(g_settings.userDefinedTaskbarButtonSize);
       if (auto innerElementChild = FindChildByClassName(child, L"Taskbar.TaskListButtonPanel")) {
+        ClearDpOnUndoOnce(innerElementChild, winrt::Windows::UI::Xaml::FrameworkElement::MinWidthProperty(), L"MinWidth");
         innerElementChild.MinWidth(g_settings.userDefinedTaskbarButtonSize);
       }
     }
     if (className == L"Taskbar.SearchBoxButton") {
+      ClearDpOnUndoOnce(child, winrt::Windows::UI::Xaml::FrameworkElement::MinWidthProperty(), L"MinWidth");
       child.MinWidth(g_settings.userDefinedTaskbarButtonSize);
       if (auto innerElementChild = FindChildByClassName(child, L"Taskbar.TaskListButtonPanel")) {
+        ClearDpOnUndoOnce(innerElementChild, winrt::Windows::UI::Xaml::FrameworkElement::MinWidthProperty(), L"MinWidth");
         innerElementChild.MinWidth(g_settings.userDefinedTaskbarButtonSize);
       }
     } else if (className == L"Taskbar.ExperienceToggleButton") {
@@ -2088,6 +2176,8 @@ double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount,
       if (innerElementChild) {
         auto iconElementChild = FindChildByName(innerElementChild, L"Icon");
         if (iconElementChild) {
+          ClearDpOnUndoOnce(iconElementChild, winrt::Windows::UI::Xaml::FrameworkElement::WidthProperty(), L"Width");
+          ClearDpOnUndoOnce(iconElementChild, winrt::Windows::UI::Xaml::FrameworkElement::HeightProperty(), L"Height");
           iconElementChild.Width(g_settings.userDefinedTaskbarIconSize);
           iconElementChild.Height(g_settings.userDefinedTaskbarIconSize);
           auto currentIconAppName = child.GetValue(
@@ -2111,6 +2201,7 @@ double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount,
         if (auto RightOverflowButtonDivider =
                 FindChildByName(OverflowToggleButtonRootPanel, L"RightOverflowButtonDivider")) {
           if (g_settings.userDefinedTrayAreaDivider) {
+            ClearDpOnUndoOnce(RightOverflowButtonDivider, winrt::Windows::UI::Xaml::UIElement::OpacityProperty(), L"Opacity");
             RightOverflowButtonDivider.Opacity(0);
           } else {
             StyleNativeDividerElement(RightOverflowButtonDivider);
@@ -2130,8 +2221,10 @@ double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount,
                                                    L"Windows.UI.Xaml.Controls.Border")) {
               if (auto grid = FindChildByClassName(border,
                                                    L"Windows.UI.Xaml.Controls.Grid")) {
+                ClearDpOnUndoOnce(grid, winrt::Windows::UI::Xaml::FrameworkElement::HeightProperty(), L"Height");
                 grid.Height(3.8);
                 if (auto progressBarTrack = FindChildByName(grid, L"ProgressBarTrack")) {
+                  ClearDpOnUndoOnce(progressBarTrack, winrt::Windows::UI::Xaml::UIElement::OpacityProperty(), L"Opacity");
                   progressBarTrack.Opacity(0.5);
                 }
               }
@@ -2139,6 +2232,8 @@ double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount,
           }
         }
       } else if (auto runningIndicator = FindChildByName(iconPanelElement, L"RunningIndicator")) {
+        ClearDpOnUndoOnce(runningIndicator, winrt::Windows::UI::Xaml::FrameworkElement::HeightProperty(), L"Height");
+        ClearDpOnUndoOnce(runningIndicator, winrt::Windows::UI::Xaml::UIElement::OpacityProperty(), L"Opacity");
         runningIndicator.Height(3.5);
         runningIndicator.Opacity(1);
       }
@@ -2298,7 +2393,7 @@ void UnbindTrayFrameCentered() {
 void EnsureTrayFrameCentered(FrameworkElement const& trayFrame) {
   if (!trayFrame) return;
   SetOnce<winrt::Windows::UI::Xaml::VerticalAlignment>(
-      L"trayFrame.VerticalAlignment", VerticalAlignment::Center,
+      UndoKey(winrt::get_abi(trayFrame), L"VerticalAlignment"), VerticalAlignment::Center,
       [trayFrame] { return trayFrame.VerticalAlignment(); },
       [trayFrame](winrt::Windows::UI::Xaml::VerticalAlignment v) {
         trayFrame.VerticalAlignment(v);
@@ -4775,32 +4870,50 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
       Wh_Log(L"Invalid size detected! Panel Height");
       return false;
     }
-    // Record the shell's own values the first time, so unloading can put them back instead of
-    // guessing at a default.
-    SetOnce<double>(L"trayFrame.Height", g_settings.userDefinedTaskbarHeight,
-                    [trayFrame] { return trayFrame.Height(); },
-                    [trayFrame](double v) { trayFrame.Height(v); });
-    SetOnce<double>(L"trayFrame.MaxHeight", g_settings.userDefinedTaskbarHeight,
-                    [trayFrame] { return trayFrame.MaxHeight(); },
-                    [trayFrame](double v) { trayFrame.MaxHeight(v); });
-    SetOnce<double>(L"taskFrame.Height", heightValue,
-                    [taskFrame] { return taskFrame.Height(); },
-                    [taskFrame](double v) { taskFrame.Height(v); });
-    SetOnce<double>(L"taskFrame.MaxHeight", heightValue,
-                    [taskFrame] { return taskFrame.MaxHeight(); },
-                    [taskFrame](double v) { taskFrame.MaxHeight(v); });
-    SetOnce<double>(L"repeater.Height", g_settings.userDefinedTaskbarHeight,
-                    [taskbarFrameRepeater] { return taskbarFrameRepeater.Height(); },
-                    [taskbarFrameRepeater](double v) { taskbarFrameRepeater.Height(v); });
-    SetOnce<double>(L"repeater.MaxHeight", g_settings.userDefinedTaskbarHeight,
-                    [taskbarFrameRepeater] { return taskbarFrameRepeater.MaxHeight(); },
-                    [taskbarFrameRepeater](double v) { taskbarFrameRepeater.MaxHeight(v); });
-    SetOnce<double>(L"repeater.Width", rootWidth,
-                    [taskbarFrameRepeater] { return taskbarFrameRepeater.Width(); },
-                    [taskbarFrameRepeater](double v) { taskbarFrameRepeater.Width(v); });
-    SetOnce<double>(L"repeater.MaxWidth", rootWidth,
-                    [taskbarFrameRepeater] { return taskbarFrameRepeater.MaxWidth(); },
-                    [taskbarFrameRepeater](double v) { taskbarFrameRepeater.MaxWidth(v); });
+    // Restore the shell's actual native dimensions, not a possibly transient startup value
+    // captured after the upstream icon-height hook has already written its custom height.
+    const double nativeTaskbarHeight =
+        g_originalTaskbarHeight > 0 ? static_cast<double>(g_originalTaskbarHeight) : 48.0;
+    RecordUndo(L"native.trayFrame.Height", [trayFrame, nativeTaskbarHeight] {
+      wchar_t line[200];
+      swprintf_s(line, L"undo-restore-detail: trayFrame.Height -> native %.2f",
+                 nativeTaskbarHeight);
+      AppendTextTrace(line);
+      trayFrame.Height(nativeTaskbarHeight);
+    });
+    RecordUndo(L"native.trayFrame.MaxHeight", [trayFrame] {
+      trayFrame.ClearValue(winrt::Windows::UI::Xaml::FrameworkElement::MaxHeightProperty());
+    });
+    RecordUndo(L"native.taskFrame.Height", [taskFrame, nativeTaskbarHeight] {
+      wchar_t line[200];
+      swprintf_s(line, L"undo-restore-detail: taskFrame.Height -> native %.2f",
+                 nativeTaskbarHeight);
+      AppendTextTrace(line);
+      taskFrame.Height(nativeTaskbarHeight);
+    });
+    RecordUndo(L"native.taskFrame.MaxHeight", [taskFrame] {
+      taskFrame.ClearValue(winrt::Windows::UI::Xaml::FrameworkElement::MaxHeightProperty());
+    });
+    RecordUndo(L"native.repeater.Height", [taskbarFrameRepeater] {
+      taskbarFrameRepeater.ClearValue(winrt::Windows::UI::Xaml::FrameworkElement::HeightProperty());
+    });
+    RecordUndo(L"native.repeater.MaxHeight", [taskbarFrameRepeater] {
+      taskbarFrameRepeater.ClearValue(winrt::Windows::UI::Xaml::FrameworkElement::MaxHeightProperty());
+    });
+    RecordUndo(L"native.repeater.Width", [taskbarFrameRepeater] {
+      taskbarFrameRepeater.ClearValue(winrt::Windows::UI::Xaml::FrameworkElement::WidthProperty());
+    });
+    RecordUndo(L"native.repeater.MaxWidth", [taskbarFrameRepeater] {
+      taskbarFrameRepeater.ClearValue(winrt::Windows::UI::Xaml::FrameworkElement::MaxWidthProperty());
+    });
+    trayFrame.Height(g_settings.userDefinedTaskbarHeight);
+    trayFrame.MaxHeight(g_settings.userDefinedTaskbarHeight);
+    taskFrame.Height(heightValue);
+    taskFrame.MaxHeight(heightValue);
+    taskbarFrameRepeater.Height(g_settings.userDefinedTaskbarHeight);
+    taskbarFrameRepeater.MaxHeight(g_settings.userDefinedTaskbarHeight);
+    taskbarFrameRepeater.Width(rootWidth);
+    taskbarFrameRepeater.MaxWidth(rootWidth);
   }
   auto widgetVisual = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(widgetMainView);
   auto [widgetVisual_w, widgetVisual_h] = widgetVisual.Size();
@@ -5111,6 +5224,7 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
       if (!g_unloading) {
         // The start button is a repeater child: the rig's RootGrid shift already carries it, so its
         // own offset is a static correction, never a second animation on the same carrier.
+        RecordVisualOffsetVectorOnce(L"startButton.offset", startButtonVisual, L"start.button");
         startButtonVisual.StopAnimation(L"Offset");
         startButtonVisual.Offset({static_cast<float>(offsetStartButton),
                                   startButtonVisual.Offset().y, startButtonVisual.Offset().z});
@@ -5213,13 +5327,13 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
   if (!taskbarBackground) return false;
   auto taskbarStroke = FindChildByName(backgroundFillParent, L"BackgroundStroke");
   if (taskbarStroke) {
-    SetOnce<double>(L"taskbarStroke.Opacity", g_unloading ? 1.0 : 0.0,
+    SetOnce<double>(UndoKey(winrt::get_abi(taskbarStroke), L"Opacity"), g_unloading ? 1.0 : 0.0,
                   [taskbarStroke] { return taskbarStroke.Opacity(); },
                   [taskbarStroke](double v) { taskbarStroke.Opacity(v); });
   }
   auto screenEdgeStroke = FindChildByName(rootGridTaskBar, L"ScreenEdgeStroke");
   if (screenEdgeStroke) {
-    SetOnce<double>(L"screenEdgeStroke.Opacity", g_unloading ? 1.0 : 0.0,
+    SetOnce<double>(UndoKey(winrt::get_abi(screenEdgeStroke), L"Opacity"), g_unloading ? 1.0 : 0.0,
                   [screenEdgeStroke] { return screenEdgeStroke.Opacity(); },
                   [screenEdgeStroke](double v) { screenEdgeStroke.Opacity(v); });
   }
@@ -5227,6 +5341,7 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
   auto userDefinedTaskbarBackgroundOpacity = std::to_wstring(g_settings.userDefinedTaskbarBackgroundOpacity / 100.0f);
   auto userDefinedTaskbarBackgroundTint = std::to_wstring(g_settings.userDefinedTaskbarBackgroundTint / 100.0f);
   if (g_settings.userDefinedCustomizeTaskbarBackground) {
+    ClearStringOnUndoOnce(backgroundFillChild, L"Windows.UI.Xaml.Shapes.Rectangle", L"Fill", true);
     SetElementPropertyFromString(backgroundFillChild, L"Windows.UI.Xaml.Shapes.Rectangle", L"Fill", L"<AcrylicBrush TintColor=\"{ThemeResource CardStrokeColorDefaultSolid}\" FallbackColor=\"{ThemeResource CardStrokeColorDefaultSolid}\" TintOpacity=\"" + userDefinedTaskbarBackgroundTint + L"\" TintLuminosityOpacity=\"" + userDefinedTaskbarBackgroundLuminosity + L"\" Opacity=\"" + userDefinedTaskbarBackgroundOpacity + L"\"/>", true);
 //    For custom brush
 //    auto compositor = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(backgroundFillChild).Compositor();
@@ -5274,17 +5389,27 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
           state.pillShapeVisual.Shapes().Append(borderShape);
           state.pillCornerRadius = cornerRadius;
           state.pillBorderThickness = borderThickness;
-          RunOnce(L"background.childVisual",
-                  [backgroundFillChild, shape = state.pillShapeVisual] {
-                    winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::
-                        SetElementChildVisual(backgroundFillChild, shape);
-                  },
-                  [backgroundFillChild] {
-                    // The shell draws the taskbar background itself; putting the child visual back to
-                    // null (its state before the mod) hands drawing back to it.
-                    winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::
-                        SetElementChildVisual(backgroundFillChild, nullptr);
-                  });
+          const std::wstring childKey =
+              UndoKey(winrt::get_abi(backgroundFillChild), L"childVisual");
+          if (g_undoKeys.insert(childKey).second) {
+            auto originalChild = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::
+                GetElementChildVisual(backgroundFillChild);
+            g_undoLog.emplace_back(childKey, [backgroundFillChild, originalChild] {
+              AppendTextTrace(L"undo-restore-detail: backgroundFill childVisual -> original object");
+              winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::
+                  SetElementChildVisual(backgroundFillChild, originalChild);
+            });
+          }
+          winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::
+              SetElementChildVisual(backgroundFillChild, state.pillShapeVisual);
+        }
+        const std::wstring clipKey = UndoKey(winrt::get_abi(backgroundFillVisual), L"clip");
+        if (g_undoKeys.insert(clipKey).second) {
+          auto originalClip = backgroundFillVisual.Clip();
+          g_undoLog.emplace_back(clipKey, [backgroundFillVisual, originalClip] {
+            AppendTextTrace(L"undo-restore-detail: backgroundFillVisual Clip -> original clip object");
+            backgroundFillVisual.Clip(originalClip);
+          });
         }
         backgroundFillVisual.Clip(compositorTaskBackground.CreateGeometricClip(state.pillGeometry));
         if (!g_settings.userDefinedFullWidthTaskbarBackground) {
