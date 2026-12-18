@@ -1963,7 +1963,13 @@ void StyleNativeDividerElement(winrt::Windows::UI::Xaml::FrameworkElement const&
   }
   if (*hex == L'#') ++hex;
   std::wstring fillBrush = L"<SolidColorBrush Color=\"#" + std::wstring(hex) + L"\"/>";
-  ClearStringOnUndoOnce(element, L"Windows.UI.Xaml.Shapes.Rectangle", L"Fill", true);
+  if (auto rectangle = element.try_as<winrt::Windows::UI::Xaml::Shapes::Rectangle>()) {
+    const std::wstring brushKey = UndoKey(winrt::get_abi(element), L"FillBrush");
+    if (g_undoKeys.insert(brushKey).second) {
+      auto originalBrush = rectangle.Fill();
+      g_undoLog.emplace_back(brushKey, [rectangle, originalBrush] { rectangle.Fill(originalBrush); });
+    }
+  }
   SetElementPropertyFromString(element, L"Windows.UI.Xaml.Shapes.Rectangle", L"Fill", fillBrush.c_str(), true);
   if (originalHex) {
     Wh_FreeStringSetting(originalHex);
@@ -5341,7 +5347,13 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
   auto userDefinedTaskbarBackgroundOpacity = std::to_wstring(g_settings.userDefinedTaskbarBackgroundOpacity / 100.0f);
   auto userDefinedTaskbarBackgroundTint = std::to_wstring(g_settings.userDefinedTaskbarBackgroundTint / 100.0f);
   if (g_settings.userDefinedCustomizeTaskbarBackground) {
-    ClearStringOnUndoOnce(backgroundFillChild, L"Windows.UI.Xaml.Shapes.Rectangle", L"Fill", true);
+    if (auto fillRectangle = backgroundFillChild.try_as<winrt::Windows::UI::Xaml::Shapes::Rectangle>()) {
+      const std::wstring brushKey = UndoKey(winrt::get_abi(backgroundFillChild), L"FillBrush");
+      if (g_undoKeys.insert(brushKey).second) {
+        auto originalBrush = fillRectangle.Fill();
+        g_undoLog.emplace_back(brushKey, [fillRectangle, originalBrush] { fillRectangle.Fill(originalBrush); });
+      }
+    }
     SetElementPropertyFromString(backgroundFillChild, L"Windows.UI.Xaml.Shapes.Rectangle", L"Fill", L"<AcrylicBrush TintColor=\"{ThemeResource CardStrokeColorDefaultSolid}\" FallbackColor=\"{ThemeResource CardStrokeColorDefaultSolid}\" TintOpacity=\"" + userDefinedTaskbarBackgroundTint + L"\" TintLuminosityOpacity=\"" + userDefinedTaskbarBackgroundLuminosity + L"\" Opacity=\"" + userDefinedTaskbarBackgroundOpacity + L"\"/>", true);
 //    For custom brush
 //    auto compositor = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(backgroundFillChild).Compositor();
