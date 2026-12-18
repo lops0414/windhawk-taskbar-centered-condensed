@@ -66,6 +66,8 @@ enum class Target {
 Target g_target;
 
 std::atomic<bool> g_taskbarViewDllLoadedStartButtonPosition;
+std::atomic<bool> g_taskbarViewRetryStop{false};
+std::thread g_taskbarViewRetryThread;
 thread_local bool g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride;
 thread_local bool g_inShowStartButtonContextMenu;
 
@@ -2400,28 +2402,38 @@ void Wh_ModAfterInitStartButtonPosition() {
                 // Explorer was just started: Taskbar.View.dll loads after this point.
                 // The LoadLibraryExW hook is not reliable here - another mod hooks the
                 // same function - so poll for the module as well.
-                std::thread([] {
+                g_taskbarViewRetryStop = false;
+                if (g_taskbarViewRetryThread.joinable()) {
+                    g_taskbarViewRetryThread.join();
+                }
+                g_taskbarViewRetryThread = std::thread([] {
                     for (int attempt = 0; attempt < 30; ++attempt) {
                         if (g_taskbarViewDllLoadedStartButtonPosition.load() ||
-                            g_unloading) {
+                            g_unloading.load() || g_taskbarViewRetryStop.load()) {
                             return;
                         }
-                        std::this_thread::sleep_for(
-                            std::chrono::milliseconds(500));
+                        for (int slice = 0; slice < 25; ++slice) {
+                            if (g_taskbarViewRetryStop.load() || g_unloading.load()) return;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        }
+                        if (g_taskbarViewRetryStop.load() || g_unloading.load()) return;
                         HMODULE module = GetTaskbarViewModuleHandle();
-                        if (!module) {
-                            continue;
-                        }
-                        if (g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) {
+                        if (!module) continue;
+                        if (g_taskbarViewRetryStop.load() || g_unloading.load() ||
+                            g_taskbarViewDllLoadedStartButtonPosition.load()) {
                             return;
                         }
+                        if (g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) return;
+                        if (g_taskbarViewRetryStop.load() || g_unloading.load()) return;
                         Wh_Log(L"Got Taskbar.View.dll (retry)");
-                        if (HookTaskbarViewDllSymbolsStartButtonPosition(module)) {
+                        if (g_taskbarViewRetryStop.load() || g_unloading.load()) return;
+                        if (HookTaskbarViewDllSymbolsStartButtonPosition(module) &&
+                            !g_taskbarViewRetryStop.load() && !g_unloading.load()) {
                             Wh_ApplyHookOperations();
                         }
                         return;
                     }
-                }).detach();
+                });
             }
         }
 
@@ -2443,6 +2455,10 @@ void Wh_ModBeforeUninitStartButtonPosition() {
     
 
     g_unloading = true;
+    g_taskbarViewRetryStop = true;
+    if (g_taskbarViewRetryThread.joinable()) {
+        g_taskbarViewRetryThread.join();
+    }
 
     if (g_target == Target::Explorer) {
         HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
@@ -2460,8 +2476,10 @@ void Wh_ModBeforeUninitStartButtonPosition() {
 }
 
 void Wh_ModUninitStartButtonPosition() {
-    
-
+    g_taskbarViewRetryStop = true;
+    if (g_taskbarViewRetryThread.joinable()) {
+        g_taskbarViewRetryThread.join();
+    }
     if (g_target == Target::Explorer) {
         RestoreMenuPositions();
     }

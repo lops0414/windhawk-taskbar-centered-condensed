@@ -866,7 +866,7 @@ DWORD WINAPI DockEdgePipeThread(LPVOID) {
     sa.lpSecurityDescriptor = descriptor;
     HANDLE pipe = CreateNamedPipeW(
         kDockEdgePipeName, PIPE_ACCESS_DUPLEX,
-        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
         PIPE_UNLIMITED_INSTANCES, 64, 64, 0, &sa);
     LocalFree(descriptor);
     if (pipe == INVALID_HANDLE_VALUE) {
@@ -883,7 +883,27 @@ DWORD WINAPI DockEdgePipeThread(LPVOID) {
       }
     }
     g_pipeServerHandle = pipe;
-    if (ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED) {
+    // PIPE_NOWAIT makes waiting for a client a bounded poll. The old blocking accept raced a
+    // single CancelSynchronousIo at unload and could block forever after the cancellation landed
+    // before ConnectNamedPipe entered the kernel. This loop always reaches the running check.
+    bool connected = false;
+    while (g_pipeServerRunning.load()) {
+      if (ConnectNamedPipe(pipe, nullptr)) {
+        connected = true;
+        break;
+      }
+      const DWORD connectError = GetLastError();
+      if (connectError == ERROR_PIPE_CONNECTED) {
+        connected = true;
+        break;
+      }
+      if (connectError == ERROR_PIPE_LISTENING || connectError == ERROR_NO_DATA) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        continue;
+      }
+      break;
+    }
+    if (connected) {
       // Request byte:
       //   0  -> reply 4 bytes: the dock's right edge
       //   2  -> reply 8 bytes: the HWND the sandbox identified as the notification centre
@@ -973,7 +993,6 @@ void StopFlyoutServicesForUnload() {
   if (g_flyoutWorkerThread.joinable()) g_flyoutWorkerThread.join();
   g_pipeServerRunning = false;
   if (g_dockEdgePipeServerThread.joinable()) {
-    CancelSynchronousIo(g_dockEdgePipeServerThread.native_handle());
     g_dockEdgePipeServerThread.join();
   }
   AppendTextTrace(L"unload-clean: flyout worker and pipe server joined");
