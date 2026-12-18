@@ -26,6 +26,232 @@ HWND FindControlCenterWindow();
 bool SyncControlCenterWindowPosition(bool restoreOriginal);
 
 // ---------------------------------------------------------------------------
+// R30: reserve the gap between a maximized app's visible bottom and the dock.
+// A standard AppBar only shrinks the native work area; Windows/Chrome/UWP then
+// compute their own maximized bounds. The target is derived from measured pill
+// and monitor boundaries, never from a fixed gap. One hidden message window on
+// a joinable worker thread owns the registration and removes it on shutdown.
+// ---------------------------------------------------------------------------
+extern bool g_PartialMode;
+constexpr UINT kDockGapAppBarCallback = WM_USER + 0x57;
+constexpr PCWSTR kDockGapAppBarClass = L"WinDockR30GapAppBar";
+std::thread g_dockGapThread;
+std::atomic<bool> g_dockGapStop{false};
+std::atomic<int> g_dockGapTargetBottomPx{0};
+std::atomic<int> g_dockGapAppliedBottomPx{0};
+std::atomic<double> g_dockGapPillTopDip{0.0};
+std::atomic<double> g_dockGapPillBottomDip{0.0};
+std::atomic<double> g_dockGapScreenBottomDip{0.0};
+std::atomic<double> g_dockGapTargetTopDip{0.0};
+std::atomic<double> g_dockGapExpectedGapDip{0.0};
+std::atomic<int> g_dockGapOffsetY{0};
+std::atomic<double> g_dockGapScale{1.0};
+HWND g_gapOwnWindow = nullptr;
+int g_gapMeasuredBottomPx = 0;
+
+int MeasureMaximizedVisibleBottomImpl(HWND ownWindow) {
+  std::pair<int, HWND> state{0, ownWindow};
+  EnumWindows(
+      [](HWND hWnd, LPARAM lParam) -> BOOL {
+        auto* out = reinterpret_cast<std::pair<int, HWND>*>(lParam);
+        if (!hWnd || hWnd == out->second || !IsWindowVisible(hWnd) || !IsZoomed(hWnd)) {
+          return TRUE;
+        }
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+            cloaked != 0) {
+          return TRUE;
+        }
+        RECT visible{};
+        if (SUCCEEDED(DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, &visible,
+                                            sizeof(visible))) &&
+            visible.right > visible.left && visible.bottom > visible.top) {
+          out->first = std::max(out->first, static_cast<int>(visible.bottom));
+        }
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&state));
+  return state.first;
+}
+
+void TraceDockGap(int maxBottomPx, PCWSTR phase) {
+  const double scale = g_dockGapScale.load();
+  if (!(scale > 0.01)) return;
+  const double maxBottom = static_cast<double>(maxBottomPx) / scale;
+  const double pillTop = g_dockGapPillTopDip.load();
+  const double pillBottom = g_dockGapPillBottomDip.load();
+  const double screenBottom = g_dockGapScreenBottomDip.load();
+  const double gapTop = pillTop - maxBottom;
+  const double gapBottom = screenBottom - pillBottom;
+  const double delta = std::abs(gapTop - gapBottom);
+  const double expectedGap = g_dockGapExpectedGapDip.load();
+  const bool pass = maxBottomPx > 0 && gapTop > 0.0 && delta <= 1.0 &&
+                    std::abs(gapTop - expectedGap) <= 1.0 &&
+                    std::abs(gapBottom - expectedGap) <= 1.0;
+  wchar_t line[512];
+  swprintf_s(line,
+             L"dock-gap: phase=%s maxBottom=%.2f pillTop=%.2f pillBottom=%.2f screenBottom=%.2f "
+             L"gapTop=%.2f gapBottom=%.2f delta=%.2f offsetY=%d expectedGap=%.2f result=%s "
+             L"targetBottomDip=%.2f appliedBottomPx=%d",
+             phase, maxBottom, pillTop, pillBottom, screenBottom, gapTop, gapBottom, delta,
+             g_dockGapOffsetY.load(), expectedGap, pass ? L"OK" : L"FAIL",
+             g_dockGapTargetTopDip.load(), g_dockGapAppliedBottomPx.load());
+  AppendTextTrace(line);
+}
+
+LRESULT CALLBACK DockGapAppBarProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  if (msg == kDockGapAppBarCallback) {
+    return 0;
+  }
+  return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+void PublishDockGapReservation(HWND taskbarWnd, double scale, double pillTopDip,
+                               double pillBottomDip) {
+  if (g_PartialMode || g_unloading || !taskbarWnd || !(scale > 0.01)) return;
+  HMONITOR monitor = MonitorFromWindow(taskbarWnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO info{sizeof(info)};
+  if (!GetMonitorInfoW(monitor, &info)) return;
+  const double screenBottomDip = static_cast<double>(info.rcMonitor.bottom) / scale;
+  // R30 dynamic target: LoadSettings stores TaskbarOffsetY internally as -abs(offsetY) unless
+  // the bottom is flattened/unloading. The existing frame-height formula adds
+  // abs(internal * 2) to the taskbar height; the pill floats inside that enlarged frame and its
+  // measured lower gap equals that same 2*|offsetY|. Derive the expected gap from the effective
+  // setting only (no numeric gap literals). TaskbarOffsetY=6 therefore yields expectedGap=12.
+  const signed int effectiveOffset =
+      (g_unloading || g_settings.userDefinedFlatTaskbarBottomCorners ||
+       g_settings.userDefinedFullWidthTaskbarBackground)
+          ? 0
+          : static_cast<signed int>(g_settings.userDefinedTaskbarOffsetY);
+  const int offsetYSetting = effectiveOffset < 0 ? -effectiveOffset : 0;
+  const double expectedGapDip = static_cast<double>(offsetYSetting) * 2.0;
+  const double desiredMaxBottomDip = pillTopDip - expectedGapDip;
+  const int targetPx = static_cast<int>(std::llround(desiredMaxBottomDip * scale));
+  g_dockGapExpectedGapDip.store(expectedGapDip);
+  g_dockGapOffsetY.store(offsetYSetting);
+  g_dockGapPillTopDip.store(pillTopDip);
+  g_dockGapPillBottomDip.store(pillBottomDip);
+  g_dockGapScreenBottomDip.store(screenBottomDip);
+  g_dockGapTargetTopDip.store(desiredMaxBottomDip);
+  g_dockGapScale.store(scale);
+  g_dockGapTargetBottomPx.store(targetPx);
+}
+
+void StartDockGapAppBar() {
+  if (g_PartialMode || g_dockGapThread.joinable()) return;
+  g_dockGapStop = false;
+  g_dockGapThread = std::thread([] {
+    AppendTextTrace(L"dock-gap-worker: begin");
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &DockGapAppBarProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = kDockGapAppBarClass;
+    ATOM atom = RegisterClassExW(&wc);
+    if (!atom && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+      wchar_t line[128];
+      swprintf_s(line, L"dock-gap-worker: RegisterClass failed err=%lu", GetLastError());
+      AppendTextTrace(line);
+      return;
+    }
+    HWND hwnd = CreateWindowExW(0, kDockGapAppBarClass, L"WinDock R30 reserved gap",
+                                WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!hwnd) {
+      wchar_t line[128];
+      swprintf_s(line, L"dock-gap-worker: CreateWindow failed err=%lu", GetLastError());
+      AppendTextTrace(line);
+      return;
+    }
+    g_gapOwnWindow = hwnd;
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(abd);
+    abd.hWnd = hwnd;
+    abd.uCallbackMessage = kDockGapAppBarCallback;
+    SetLastError(0);
+    BOOL registered = SHAppBarMessage(ABM_NEW, &abd);
+    DWORD abmError = registered ? 0 : GetLastError();
+    int regAttempts = 1;
+    ULONGLONG lastRegTry = GetTickCount64();
+    {
+      wchar_t regLine[192];
+      swprintf_s(regLine, L"dock-gap-worker: ABM_NEW result=%d err=%lu hwnd=%p comHr=0x%08X",
+                 registered ? 1 : 0, abmError, hwnd, static_cast<unsigned>(comHr));
+      AppendTextTrace(regLine);
+    }
+    int appliedTarget = 0;
+    int lastLoggedBottom = -1;
+    ULONGLONG lastAppliedTick = 0;
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(monitor, &info)) info = {};
+    while (!g_dockGapStop.load()) {
+      MSG msg{};
+      while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      }
+      const int target = g_dockGapTargetBottomPx.load();
+      if (!registered && target > 0 && GetTickCount64() - lastRegTry > 200) {
+        lastRegTry = GetTickCount64();
+        ++regAttempts;
+        SetLastError(0);
+        registered = SHAppBarMessage(ABM_NEW, &abd);
+        if (registered || regAttempts % 10 == 0) {
+          wchar_t regLine[192];
+          swprintf_s(regLine,
+                     L"dock-gap-worker: ABM_NEW retry attempt=%d result=%d err=%lu target=%d",
+                     regAttempts, registered ? 1 : 0, registered ? 0UL : GetLastError(), target);
+          AppendTextTrace(regLine);
+        }
+      }
+      if (registered && target > 0 && target != appliedTarget) {
+        abd.uEdge = ABE_BOTTOM;
+        abd.rc = {info.rcMonitor.left, target, info.rcMonitor.right, info.rcMonitor.bottom};
+        SHAppBarMessage(ABM_QUERYPOS, &abd);
+        abd.uEdge = ABE_BOTTOM;
+        abd.rc.top = target;
+        const UINT_PTR setResult = SHAppBarMessage(ABM_SETPOS, &abd);
+        appliedTarget = target;
+        g_dockGapAppliedBottomPx.store(target);
+        lastAppliedTick = GetTickCount64();
+        lastLoggedBottom = -1;
+        wchar_t line[256];
+        swprintf_s(line,
+                   L"dock-gap-worker: ABM_SETPOS result=%llu target=%d rect=[%ld,%ld,%ld,%ld]",
+                   static_cast<unsigned long long>(setResult), target, abd.rc.left, abd.rc.top,
+                   abd.rc.right, abd.rc.bottom);
+        AppendTextTrace(line);
+      }
+      if (appliedTarget > 0 && GetTickCount64() - lastAppliedTick > 80) {
+        const int measured = MeasureMaximizedVisibleBottomImpl(hwnd);
+        if (measured > 0 && measured != lastLoggedBottom) {
+          lastLoggedBottom = measured;
+          TraceDockGap(measured, L"reserved");
+        }
+      }
+      Sleep(4);
+    }
+    if (registered) {
+      const BOOL removed = SHAppBarMessage(ABM_REMOVE, &abd);
+      AppendTextTrace(removed ? L"dock-gap-worker: ABM_REMOVE ok native work area restored"
+                              : L"dock-gap-worker: ABM_REMOVE failed");
+    }
+    g_dockGapAppliedBottomPx.store(0);
+    if (hwnd) DestroyWindow(hwnd);
+    g_gapOwnWindow = nullptr;
+    if (atom) UnregisterClassW(kDockGapAppBarClass, wc.hInstance);
+    if (SUCCEEDED(comHr)) CoUninitialize();
+    AppendTextTrace(L"dock-gap-worker: end");
+  });
+}
+
+void StopDockGapAppBar() {
+  g_dockGapStop = true;
+  if (g_dockGapThread.joinable()) g_dockGapThread.join();
+}
+
+// ---------------------------------------------------------------------------
 // Undo log.
 //
 // The mod rewrites a lot of shell state: element sizes, margins, corner radii, icon sizes,
@@ -509,7 +735,8 @@ void AppendTextTrace(PCWSTR text) {
                               wcsncmp(text, L"pad-eq:", 7) == 0 || wcsncmp(text, L"pillwrite:", 10) == 0 ||
                               vAlignTrace ||
                               wcsncmp(text, L"v-align-reassert:", 17) == 0 ||
-                              wcsncmp(text, L"trayY:", 6) == 0 || wcsncmp(text, L"trayY-assert:", 13) == 0;
+                              wcsncmp(text, L"trayY:", 6) == 0 || wcsncmp(text, L"trayY-assert:", 13) == 0 ||
+                              wcsncmp(text, L"dock-gap:", 9) == 0 || wcsncmp(text, L"dock-gap-worker:", 16) == 0;
   if (needsWallClock) {
     wchar_t stamped[1024];
     swprintf_s(stamped, L"[wall=%lld] %s", static_cast<long long>(WallClockMs()), text);
@@ -3776,6 +4003,8 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
       // (50 dip = 100 px rows -> geometric 923.00, reported 922.75).
       vPillCenterReport =
           vRootTopDip + vPillLocalTop + (vPillHeight - 1.0 / vDpiScale) / 2.0;
+      PublishDockGapReservation(taskbarWnd, vDpiScale, vRootTopDip + vPillLocalTop,
+                                vRootTopDip + vPillLocalTop + vPillHeight);
       // Cluster / repeater: keep the start button's own animated offset and the ancestors above the
       // repeater, swap only the repeater's composition Y so the start button rect is centred on
       // the pill.
@@ -5878,6 +6107,7 @@ BOOL Wh_ModInit() {
 }
 void Wh_ModAfterInit() {
   StartForceApplyWatcher();
+  StartDockGapAppBar();
   if constexpr (kEnableFlyoutAlignment) {
     // Every process needs this: the one that owns a flyout positions it, and it needs the dock
     // edge. The worker fetches it over the pipe so the hook never does I/O on its own thread.
@@ -5963,6 +6193,7 @@ void Wh_ModBeforeUninit() {
 void Wh_ModUninit() {
   AppendTextTrace(L"uninit: begin");
   StopForceApplyWatcher();
+  StopDockGapAppBar();
   if (g_PartialMode) {
     AppendTextTrace(L"uninit: partial mode");
     return;
