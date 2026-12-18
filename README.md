@@ -42,6 +42,8 @@ Huge thanks to these awesome developers who made this mod possible -- your contr
 | `TaskbarHeight` | Taskbar height | Set the height of the taskbar (Default is 74) | Non-negative integer |
 | `TaskbarIconSize` | Taskbar icon size | Set the width and height of taskbar icons (Default is 42) | Non-negative integer |
 | `TaskbarButtonSize` | Taskbar button size | Set the size (width and height) of taskbar buttons (Default is 74) | Non-negative integer |
+| `IconSizeSmall` | Small taskbar icon size | Icon size used for the small taskbar mode (Default is 16) | Non-negative integer |
+| `TaskbarButtonWidthSmall` | Small taskbar button size | Button width used for the small taskbar mode (Default is 32) | Non-negative integer |
 | `TaskbarOffsetY` | Taskbar vertical offset | Move the taskbar up or down. Padding of the same value is applied to the top (Default is 6) | Non-negative integer |
 | `TrayTaskGap` | Tray task gap | Adjust the space between the task area and the tray area (Default is 10) | Non-negative integer |
 | `TaskbarBackgroundHorizontalPadding` | Taskbar background horizontal padding | Set the horizontal padding on both sides of the taskbar background (Default is 2) | Non-negative integer |
@@ -66,7 +68,10 @@ Huge thanks to these awesome developers who made this mod possible -- your contr
 | `TrayIconSize` | Tray icon size | Set the width and height of tray icons. Minimum is 15. (Default is 15) | Non-negative integer |
 | `TrayButtonSize` | Tray button size | Set the size (width and height) of tray buttons. Minimum is 20. (Default is 30) | Non-negative integer |
 | `WidgetLeftmost` | Place widget on leftmost side | When enabled, the taskbar widget is moved to the leftmost side instead of its default position | Boolean (true/false) |
+| `PinStartButtonLeft` | Keep the start button at the dock's leading edge | The dock places the start button as its own section at the front of the cluster. Turn this on to exercise that path even when the shell does not pin the button itself; the button is never left outside the pill. | Boolean (true/false) |
 | `MoveFlyoutStartMenu` | Move Start Menu with Taskbar | When enabled, the Start and Search menus are moved to align with taskbar size and location (Default is on). | Boolean (true/false) |
 | `MoveFlyoutControlCenter` | Move Control Center with Taskbar | When enabled, the Control Center is moved to align with taskbar size and location (Default is on). | Boolean (true/false) |
+| `otherSystemButtonsOnTheLeft` | Move other system buttons to the left | "In addition to the Start button, also move the search and task view buttons to the left, keeping only the app icons centered" | Boolean (true/false) |
+| `searchMenuPositionInAllCases` | Position the search menu in all cases | "By default the search menu is only repositioned when opened from the Start menu; enable to reposition it in all cases" | Boolean (true/false) |
 | `MoveFlyoutNotificationCenter` | Move Notification Center with Taskbar | When enabled, the Notification Center is moved to align with taskbar size and location (Default is on). | Boolean (true/false) |
 | `AlignFlyoutInner` | Align flyout windows to the inside of the taskbar | When enabled, the flyout windows will be aligned within the bounds of the taskbar. When off, they will be 50% inside the taskbar bounds (Default is on). | Boolean (true/false) |

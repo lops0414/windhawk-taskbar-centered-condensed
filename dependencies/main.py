@@ -67,11 +67,20 @@ class URLProcessor(ABC):
         return content
 
     def download(self):
-        response = requests.get(self.url)
-        if response.status_code == 200:
-            return response.text
-        else:
-            raise Exception(f"Failed to download {self.url}")
+        # raw.githubusercontent.com times out often enough to break CI-like runs, so
+        # retry transient failures. A real failure (non-200 after the retries) still
+        # raises, so a broken pin is never silently accepted.
+        last_error = None
+        for attempt in range(1, 4):
+            try:
+                response = requests.get(self.url, timeout=60)
+                if response.status_code == 200:
+                    return response.text
+                last_error = f"HTTP {response.status_code}"
+            except requests.exceptions.RequestException as error:
+                last_error = str(error)
+            print(f"download attempt {attempt} failed for {self.url}: {last_error}")
+        raise Exception(f"Failed to download {self.url}: {last_error}")
 
     def save(self, content, filename):
         filename = self.injection_order + "_" + filename
@@ -150,15 +159,18 @@ class URLProcessor(ABC):
         patch_path = os.path.join(self.repo_root, self.patch_file)
         if not os.path.exists(patch_path):
             raise RuntimeError(f"missing patch file: {patch_path}")
-        try:
-            subprocess.run([
-                "git",
-                "apply",
-                patch_path,
-            ], cwd=self.repo_root, check=True)
-        except subprocess.CalledProcessError as exc:
+        # The patch is a diff between LF files, but a checkout with core.autocrlf=true
+        # leaves CRLF in the working tree and then not a single context line matches the
+        # tree the generator just wrote. Normalise the patch instead of depending on the
+        # machine's git configuration.
+        with open(patch_path, "rb") as handle:
+            patch_bytes = handle.read().replace(b"\r\n", b"\n")
+        result = subprocess.run(["git", "apply", "-"], cwd=self.repo_root,
+                                input=patch_bytes, capture_output=True)
+        if result.returncode != 0:
             raise RuntimeError(
-                f"Failed to apply patch {patch_path}: {exc}") from exc
+                f"Failed to apply patch {patch_path}: "
+                f"{result.stderr.decode('utf-8', 'replace').strip()}")
 
 
 ######################################################################
@@ -249,8 +261,8 @@ def generate_mod_art():
 
 def build_mods():
     return [
-        TaskbarIconSizeMod(hash_sha="c4d4cec"),
-        StartButtonPosition(hash_sha="862ba36"),
+        TaskbarIconSizeMod(hash_sha="3188655e2"),
+        StartButtonPosition(hash_sha="8854f71d0"),
         # TaskbarStylerMod(hash_sha="423d961"),
     ]
 

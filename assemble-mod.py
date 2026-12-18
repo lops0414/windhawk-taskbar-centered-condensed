@@ -118,17 +118,33 @@ def main(major_minor="1.4", version_override=None):
     header_contents = header_contents.replace('{mod_settings}', mod_settings_block)
     header_contents = header_contents.replace('{version_code}', version)
 
-    merged_contents = header_contents.rstrip() + "\n"
+    # R28: every concatenated segment is wrapped in a provenance marker pair so the single-file
+    # product shows where each line came from. The markers are comments only; the text is untouched.
+    def marker(rel_path, upstream_line):
+        return f"//------- source: {rel_path} | upstream: {upstream_line} -------"
+
+    def end_marker(rel_path):
+        return f"//------- end: {rel_path} -------"
+
+    def wrap(rel_path, upstream_line, text):
+        body = text.rstrip()
+        return chr(10).join([marker(rel_path, upstream_line), body, end_marker(rel_path)])
+
+    segments = []
+    segments.append(wrap('mod-parts/win-dock-mod-header.txt',
+                         'no (generated header: README + mod settings substituted)',
+                         header_contents))
     dependency_files = sorted(
         path
         for path in glob.glob(os.path.join(dependencies_dir_path, '*.cpp'))
         if '-modified' not in os.path.basename(path)
     )
     for cpp_file_path in dependency_files:
-        with open(cpp_file_path, 'r', encoding='utf-8') as f:
-            cpp_contents = f.read().rstrip('\n')
-            merged_contents += f"{cpp_contents}\n"
-
+        rel = 'dependencies/modified-dependencies/' + os.path.basename(cpp_file_path)
+        patch_name = os.path.basename(cpp_file_path).replace('.wh.cpp', '.wh.cpp.patch')
+        segments.append(wrap(
+            rel, f'yes (upstream source + dependencies/patches/{patch_name})',
+            open(cpp_file_path, 'r', encoding='utf-8').read()))
     # The reference artifact keeps each mod-part's own line layout and joins the
     # header, the dependency mods and the parts with a single newline. Debug-log
     # injection and blank-line collapsing are gone: they made the injection point
@@ -141,9 +157,24 @@ def main(major_minor="1.4", version_override=None):
         'utils-apply-style-helpers.cpp',
         'win-dock-mod.cpp',
     ]
-    chunks = [merged_contents.strip()]
+    chunks = segments
+    # The shared utilities live under utils/ rather than mod-parts/: they are not a module, their
+    # text is concatenated right after the imports so the parts below can use them. Sorting by name
+    # puts log.hpp before redirect.hpp, which is the order they must appear in.
+    # An explicit list, not a glob: utils/ also holds the MSVC-only module sources (console.hpp,
+    # property.hpp) and their single-TU conversion, none of which belong in a mod built by Windhawk's
+    # clang. Only the files named here are concatenated.
+    utils_dir = os.path.join(base_dir, 'utils')
+    utils_files = [os.path.join(utils_dir, name) for name in ('log.hpp', 'redirect.hpp')]
     for part_name in part_files:
-        chunks.append(read_file(os.path.join(base_dir, 'mod-parts', part_name)).strip())
+        rel = 'mod-parts/' + part_name
+        chunks.append(wrap(rel, 'no (hand-written in this repository)',
+                           read_file(os.path.join(base_dir, 'mod-parts', part_name))))
+        if part_name == 'ascii-art-and-imports.cpp':
+            for utils_path in utils_files:
+                rel = 'utils/' + os.path.basename(utils_path)
+                chunks.append(wrap(rel, 'no (hand-written in this repository)',
+                                   read_file(utils_path)))
     merged_contents = "\n".join(chunks)
 
     merged_contents = merged_contents.replace("LoadLibrary(L", "GetModuleHandle(L")

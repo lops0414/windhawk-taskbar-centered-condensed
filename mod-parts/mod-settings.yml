@@ -13,6 +13,16 @@
   $description: Set the size (width and height) of taskbar buttons (Default is 74)
   $type: unsigned int
 
+- IconSizeSmall: 16
+  $name: Small taskbar icon size
+  $description: Icon size used for the small taskbar mode (Default is 16)
+  $type: unsigned int
+
+- TaskbarButtonWidthSmall: 32
+  $name: Small taskbar button size
+  $description: Button width used for the small taskbar mode (Default is 32)
+  $type: unsigned int
+
 - TaskbarOffsetY: 6
   $name: Taskbar vertical offset
   $description: Move the taskbar up or down. Padding of the same value is applied to the top (Default is 6)
@@ -22,11 +32,6 @@
   $name: Tray task gap
   $description: Adjust the space between the task area and the tray area (Default is 10)
   $type: unsigned int
-
-- WidgetLeftmost: false
-  $name: Place widget on leftmost side
-  $description: When enabled, the taskbar widget is moved to the leftmost side instead of its default position
-  $type: bool
 
 - TaskbarBackgroundHorizontalPadding: 2
   $name: Taskbar background horizontal padding
@@ -139,6 +144,11 @@
   $description: When enabled, the taskbar widget is moved to the leftmost side instead of its default position
   $type: bool
 
+- PinStartButtonLeft: false
+  $name: Keep the start button at the dock's leading edge
+  $description: The dock places the start button as its own section at the front of the cluster. Turn this on to exercise that path even when the shell does not pin the button itself; the button is never left outside the pill.
+  $type: bool
+
 - MoveFlyoutStartMenu: true
   $name: Move Start Menu with Taskbar
   $description: When enabled, the Start and Search menus are moved to align with taskbar size and location (Default is on).
@@ -147,6 +157,16 @@
 - MoveFlyoutControlCenter: true
   $name: Move Control Center with Taskbar
   $description: When enabled, the Control Center is moved to align with taskbar size and location (Default is on).
+  $type: bool
+
+- otherSystemButtonsOnTheLeft: false
+  $name: Move other system buttons to the left
+  $description: "In addition to the Start button, also move the search and task view buttons to the left, keeping only the app icons centered"
+  $type: bool
+
+- searchMenuPositionInAllCases: false
+  $name: Position the search menu in all cases
+  $description: "By default the search menu is only repositioned when opened from the Start menu; enable to reposition it in all cases"
   $type: bool
 
 - MoveFlyoutNotificationCenter: true

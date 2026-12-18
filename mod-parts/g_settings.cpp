@@ -19,6 +19,9 @@ struct {
   bool userDefinedIgnoreShowDesktopButton;
   bool userDefinedStyleTrayArea;
   bool userDefinedWidgetLeftmost = false;
+  // Treat the start button as its own dock section (and keep it inside the pill when the shell
+  // pins it to the taskbar's left edge).
+  bool userDefinedPinStartButtonLeft = false;
   bool userDefinedTrayAreaDivider;
   unsigned int borderColorR, borderColorG, borderColorB;
   std::vector<std::wstring> userDefinedDividedAppNames;

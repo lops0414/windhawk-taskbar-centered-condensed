@@ -2,11 +2,6 @@ void ApplySettingsDebounced(int delayMs);
 void ApplySettingsDebounced();
 void ApplySettingsFromTaskbarThreadIfRequired();
 bool g_invalidateDimensions =true;
-int g_lastRecordedStartMenuWidth=670;
-std::atomic<bool> g_already_requested_debounce_initializing = false;
-STDAPI GetDpiForMonitor(HMONITOR hmonitor, MONITOR_DPI_TYPE dpiType, UINT* dpiX, UINT* dpiY);
-
-#include <Windows.h>
 bool IsStartMenuOrbLeftAligned() {
     DWORD value = 0;
     DWORD size = sizeof(value);
