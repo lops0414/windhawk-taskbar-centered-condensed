@@ -1791,6 +1791,24 @@ void LogAllSettings() {
 // and nothing re-applies the style; a short retry loop watches this counter.
 std::atomic<int> g_applyStyleSuccessCount{0};
 FrameworkElement g_trayFrameCentered{nullptr};
+winrt::event_token g_trayFrameLayoutToken{};
+void UnbindTrayFrameCentered() {
+  if (g_trayFrameCentered) {
+    try {
+      if (g_trayFrameLayoutToken) {
+        g_trayFrameCentered.LayoutUpdated(g_trayFrameLayoutToken);
+        AppendTextTrace(L"unload-clean: trayFrame.LayoutUpdated unsubscribed");
+      }
+    } catch (winrt::hresult_error const& e) {
+      wchar_t line[192];
+      swprintf_s(line, L"unload-clean: trayFrame.LayoutUpdated detach hr=0x%08X",
+                 static_cast<unsigned>(e.code().value));
+      AppendTextTrace(line);
+    }
+    g_trayFrameLayoutToken = {};
+    g_trayFrameCentered = nullptr;
+  }
+}
 void EnsureTrayFrameCentered(FrameworkElement const& trayFrame) {
   if (!trayFrame) return;
   SetOnce<winrt::Windows::UI::Xaml::VerticalAlignment>(
@@ -1799,16 +1817,24 @@ void EnsureTrayFrameCentered(FrameworkElement const& trayFrame) {
       [trayFrame](winrt::Windows::UI::Xaml::VerticalAlignment v) {
         trayFrame.VerticalAlignment(v);
       });
-  if (g_trayFrameCentered == trayFrame) return;
+  if (g_trayFrameCentered == trayFrame && g_trayFrameLayoutToken) return;
+  if (g_trayFrameCentered && g_trayFrameLayoutToken) {
+    try {
+      g_trayFrameCentered.LayoutUpdated(g_trayFrameLayoutToken);
+    } catch (winrt::hresult_error const&) {
+      // The previous tray frame may already be gone; dropping its token is still the safe choice.
+    }
+  }
   g_trayFrameCentered = trayFrame;
   winrt::weak_ref<FrameworkElement> weakTrayFrame = trayFrame;
-  trayFrame.LayoutUpdated([weakTrayFrame](auto const&, auto const&) {
-    auto element = weakTrayFrame.get();
-    if (!element) return;
-    if (element.VerticalAlignment() != VerticalAlignment::Center) {
-      element.VerticalAlignment(VerticalAlignment::Center);
-    }
-  });
+  g_trayFrameLayoutToken = trayFrame.LayoutUpdated(
+      [weakTrayFrame](auto const&, auto const&) {
+        auto element = weakTrayFrame.get();
+        if (!element) return;
+        if (element.VerticalAlignment() != VerticalAlignment::Center) {
+          element.VerticalAlignment(VerticalAlignment::Center);
+        }
+      });
 }
 // ---------------------------------------------------------------------------
 // Dock layout model
@@ -6153,6 +6179,7 @@ void Wh_ModBeforeUninit() {
   // runs against half-restored visuals is exactly what a partial unload cannot survive.
   StopRenderTicker();
   DetachLayoutProbe();
+  UnbindTrayFrameCentered();
   for (auto& entry : g_taskbarStates) entry.second.rigActive = false;
   if (g_PartialMode) {
     AppendTextTrace(L"unload: partial mode");
