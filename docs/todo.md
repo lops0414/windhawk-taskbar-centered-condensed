@@ -878,3 +878,21 @@ B 组四静态场景（各 1 次 10 s，`tmp/b-{idle,hold,leave,sweep}-1/`）`pl
 - 预附着uwpspy基线（explorer25112，SH19040）`final-pre-*`：widget/start/repeater/traygrid/host screen y1796 h100，widget vo.y0、repeater vo.y0、grid vo.y0、host Translation=(46,0,0)；workarea1772。
 - 受控exit后128s旧explorer25112与ShellHost19040同PID始终Responding=True且OpenProcess/Wait判活True；Windhawk退出；无新CrashDump；exit时间窗Application Error/WER/AppHang匹配explorer/ShellHost **0条**（`tmp/r49a/p0-live635619-events.txt` sha`885dbc54…`）。
 - 卸载后attach/get_properties成功：`tmp/r49a/p0-post-{widget,start,repeater,traygrid,host}-props.txt`，五元素原生 layout y1796 h124；widget vo.y0、repeater vo.y0、grid vo.y0、RT identity、host Translation=(46,0,0)。workarea实际原生1824、ABM_REMOVE清理仍同前；1796/1772为mod样式或预留时值。trace `tmp/r49a/p0-exit-trace.txt` sha`97daf730…`含同一XAML cleanup/审计undo/logger顺序。原始sha总表`tmp/r49a/p0-live635619-sha.txt`。此前940655原始另存`tmp/r49a/pass940655/`，不替代本轮。
+
+## 卡 #49 P0复核退回修正与勘误（2026-12-18，audit-49）
+
+### 勘误（不重写旧提交）
+
+- `f949961` 误引根目录 `tmp/r49a/p0-*` 的trace/summary归因：真实 pass940655 冻结原件为 `tmp/r49a/pass940655/`：trace sha256 `de9305d820c6aa207d2e15b2ad02468ee275361cb0828f11e7356b43e637d11d`、summary `d664df0986eba38d50893bec4e1bd959fe0169f6af892ff8953ed8f4dc5ed6f3`、run `83a113c9…`、exit wall `1797570351148`、trace起始偏移 `599155003`。`37981576…`属于failed197262，`d664df09…`不得与failed混用；根目录`tmp/r49a`可被后续run覆写，此后每次验收冻结独立子目录，不靠根目录旧hash。
+- **口径精确化**：committed `f9f3a77` 的“纯审计undo”只指 R27 四条载体 `undo-carrier`（widget/repeater `RecordVisualOffsetVectorOnce`、host Translation、grid RTY）只记录日志、不写XAML；`RunUndoLog` 回放18条中其余14条通用undo仍会在XAML线程真实恢复XAML属性。不得概括成“整个卸载零XAML写/只读”。P0修正后仍如此。
+- **残余风险**：`RunUndoLogOnUiThread`的无超时屏障消除超时后队列lambda在DLL卸载后执行的风险；代价是若XAML线程永久不响应，卸载线程会等待不返回。机制只为可靠完成屏障，不是有界超时兜底；本轮每次UI线程Responding并实际完成屏障，但理论死锁风险如实保留，不声称有界。
+
+### P0复核修正（提交9631dea，源码+重生成patch+产物同批）
+
+- 依赖 `b_taskbar-start-button-position.wh.cpp` 意图稿→`make_patch.py --write`：`Wh_ModAfterInitStartButtonPosition` 等Taskbar.View.dll的detach lambda改命名成员 `g_taskbarViewRetryThread` + `g_taskbarViewRetryStop`；每500ms等待改20ms×25可中断片，醒来/查找模块/exchange/调Hook/Wh_ApplyHookOperations前均复核stop或g_unloading；`Wh_ModBeforeUninitStartButtonPosition`/`Wh_ModUninitStartButtonPosition` join。生成产物内已无该detach。
+- `DockEdgePipeThread`：`PIPE_WAIT`阻塞ConnectNamedPipe+卸载单次CancelSynchronousIo竞态改 `PIPE_NOWAIT` + running检查的有界10ms poll；不再需要Cancel，`StopFlyoutServicesForUnload`在running=false后直接join必达停止检查。实测.NET NamedPipeClientStream connect=True，请求0收到4字节回复1136。没有把Hang测试通过冒充。
+- **冻结在线最终构建**：经WindhawkDeploy部署 `local@taskbar-dock-like_1.4.251_673711.dll`，923,136 B，sha256 `d3a8c9392ddfbf64f30f16a21318d8dbd43fe79138dcd2ca6fdda5d519663017`；提交后再核对在线仍是该已实测hash，tmp重编非确定性哈希不同不替换已测在线。
+- **从零受控exit证据全部冻结`tmp/r49p0final/`**：预附着uwpspy explorer15120（UWP Windows.UI.Xaml.Host）五载体基线 `pre-attach.txt` sha`2d0eb0b1…`、widget/start/repeater/traygrid/host pre props sha `84260e7a…/7ff96cdb…/1eb334f9…/4b035fd0…/5424d852…`。exit wall1797574755935，trace起点偏移599532522；58个样本全部pid_alive=True且PID15120 explorer与19040 ShellHost Responding=True，窗长≥127s；`crashnew []`，无WER/App Error/AppHang匹配explorer/ShellHost（`events.txt` sha`885dbc54…`）。卸载后`p0-post-attach.txt` sha`333c3653…`及五props `12cfbdae…/00015a15…/9e4bba9a…/bec89ae0…/e25e771d…`；原生五元素y1796 h124，vo/Translation/RT原生值可读（纯审计，不是P1写回结果）。
+- trace `p0-exit-trace.txt` sha`a69784bd…`：`in-flight XAML work drained`→partial/flyout joins→`ABM_REMOVE ok native work area restored`→worker end→main background joined→delayedDump/transitionDump stopped+Tick detached/root/trayFrame unsubscribed→undo-log18条（仅四条undo-carrier审计）→final UI barrier/unload done→logger shutdown。run `p0-run.log` sha`719886c2…`、summary `08f3c575…`、tested tmp DLL `d3a8c939…`。workarea1772→原生1824、ABM_GETSTATE0；1796/1772为样式/预留时值仍不冒充原生。
+- 闸门：assemble两次幂等sha `baf61e9dedb966372ec1cf8ec711f60b0ada6a5f562e036e8ec9e2ace43e79f3`；segments11/11；compile release CLEAN923136B；hardcoded geometry OK；token diff DIFFERENT仅依赖retry线程/pipe与P0相关。真实R29 hook PASS。docs另提交。
+- **P1暂停**：未提交P1脏改动已保存`tmp/r49b-wip.patch`（609行/30999B，sha256 `10889ff467b59305b2640f5f8b15669f3a0c8e30f0e234045f701e5c42188737`）；曾误部署的P1 `357870` 已立即撤回，不称通过不提交。稳定原生捕获方案尚未验收；audit-49重新复核通过前不得恢复或部署P1。
