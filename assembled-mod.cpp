@@ -377,6 +377,13 @@ struct TaskbarState {
   winrt::weak_ref<FrameworkElement> slideRepeater;
   winrt::weak_ref<FrameworkElement> slideTrayHost;
   winrt::weak_ref<FrameworkElement> slideTrayGrid;
+  // Cluster membership for the per-child takeover (card 69), captured on every apply so the takeover
+  // drives the same children the width measurement counted (IsClusterContentChild): the widget
+  // button, the tray frame (its repeater host is excluded by containment) and the start button when
+  // the shell gave it a section of its own.
+  winrt::weak_ref<FrameworkElement> clusterWidgetButton;
+  winrt::weak_ref<FrameworkElement> clusterTrayFrame;
+  winrt::weak_ref<FrameworkElement> clusterExcludeButton;
   float repeaterNativeX{0.0f};
   bool repeaterNativeCaptured{false};
   // The fill's compositor objects are reused for the whole session (see win-dock-mod.cpp).
@@ -8026,6 +8033,7 @@ void AppendTextTrace(PCWSTR text) {
   // clock on the line itself. Only the lines that carry positions get the prefix; the rest of the
   // trace keeps its old shape so existing parsers stay valid.
   const bool needsWallClock = wcsncmp(text, L"rig:", 4) == 0 || wcsncmp(text, L"rig-arm:", 8) == 0 ||
+                              wcsncmp(text, L"rig-child:", 10) == 0 ||
                               wcsncmp(text, L"overlap:", 8) == 0 || wcsncmp(text, L"lprobe:", 7) == 0 ||
                               wcsncmp(text, L"pad-eq:", 7) == 0 || wcsncmp(text, L"pillwrite:", 10) == 0 ||
                               vAlignTrace ||
@@ -9102,6 +9110,43 @@ bool IsDescendantOf(FrameworkElement descendant, FrameworkElement ancestor) {
   return false;
 }
 
+// Which repeater children belong to the cluster (card 69). This is the membership rule the cluster
+// span is measured over, and the per-child paint takeover in DriveClusterChildren has to drive
+// exactly the same children: a member left to the shell's own 333 ms implicit Offset animation
+// drifts against the cluster while our clock runs. On 26200 that member is the search button, a
+// Taskbar.TaskbarExtensionElement - the same class as the tray's repeater host, so picking members
+// by class would drive the tray and fight its translation.
+//
+// paintLeft / paintTop are the child's position inside its parent (the measurement passes the
+// TransformToVisual bounds, the takeover the composition-free ActualOffset); they only drop
+// recycled views and collapsed children.
+bool IsClusterContentChild(FrameworkElement child, double paintLeft, double paintTop,
+                           FrameworkElement widgetButton, FrameworkElement excludeIfContains,
+                           FrameworkElement excludeIfEquals) {
+  if (!child) return false;
+  if (widgetButton && child == widgetButton) return false;
+  // A detached start button gets its own section, so it is not part of the span.
+  if (excludeIfEquals && child == excludeIfEquals) return false;
+  // The tray's repeater host contains the tray frame; testing containment instead of the item's
+  // class or index keeps it out whatever the shell puts around the tray.
+  if (excludeIfContains && IsDescendantOf(excludeIfContains, child)) return false;
+  if (paintLeft < -1000.0 || paintTop < -1000.0) return false;
+  double width = 0.0;
+  try {
+    width = static_cast<double>(child.ActualWidth());
+  } catch (...) {
+    return false;
+  }
+  if (width <= 0.0) return false;
+  // The widget button is its own section; recognized by class so the measurement path, which has
+  // no element reference, applies the same rule.
+  try {
+    return winrt::get_class_name(child) != L"Taskbar.AugmentedEntryPointButton";
+  } catch (...) {
+    return false;
+  }
+}
+
 double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount,
                                     TaskbarState& state,
                                     FrameworkElement excludeIfContains = nullptr,
@@ -9180,18 +9225,11 @@ double CalculateValidChildrenWidth(FrameworkElement element, int& childrenCount,
     }
     // The widget button is excluded from the cluster width, and its margins are left
     // alone on purpose: zeroing them made the shell and the mod take turns writing the
-    // host's layout, so every measurement caught a different value.
-    if (className == L"Taskbar.AugmentedEntryPointButton") {
-      continue;
-    }
-    // The system tray lives in a TaskbarExtensionElement of this repeater on the current shell.
-    // It is a right-aligned item, not part of the app cluster, so it must not stretch the measured
-    // span (and it has its own offset).
-    if (excludeIfContains && IsDescendantOf(excludeIfContains, child)) {
-      continue;
-    }
-    // A detached start button gets its own section, so it must not be counted here either.
-    if (excludeIfEquals && child == excludeIfEquals) {
+    // host's layout, so every measurement caught a different value. IsClusterContentChild is the
+    // one membership rule: the tray's repeater host and a start button with its own section are
+    // excluded there too, and DriveClusterChildren drives exactly this set.
+    if (!IsClusterContentChild(child, rect.X, rect.Y, nullptr, excludeIfContains,
+                               excludeIfEquals)) {
       continue;
     }
     items.push_back(Item{child, rect, className});
@@ -9669,6 +9707,11 @@ void ReassertVerticalCarriers(TaskbarState& state, PCWSTR source);
 // animation, which is what makes the painted cluster trail the pill by up to a button width. Taking
 // the children over on the rig clock - same start, same rawP, same cubic-bezier - keeps one clock
 // and removes the second trajectory without touching duration or curve.
+//
+// Card #69: the set is the cluster's contents (IsClusterContentChild), not the two app-button class
+// names the shell happened to use for the first version. The search cell is a
+// Taskbar.TaskbarExtensionElement and was left on the shell's 333 ms animation, which bounced it
+// inside an otherwise steady cluster.
 struct ClusterChildTakeover {
   uint64_t handle{0};
   winrt::weak_ref<FrameworkElement> element;
@@ -9691,6 +9734,16 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layout
   } catch (...) {
     return;
   }
+  // Membership, not a class list: the search button is a Taskbar.TaskbarExtensionElement just like
+  // the tray's repeater host, so selecting by class would drive the tray. IsClusterContentChild is
+  // the rule the cluster width is measured with. Without the tray frame reference that rule cannot
+  // tell the two apart, and driving the tray host would fight the tray's own translation, so only
+  // the app buttons are taken over until the next apply refreshes the reference - they are always
+  // cluster contents.
+  auto trayFrame = state.clusterTrayFrame.get();
+  auto widgetButton = state.clusterWidgetButton.get();
+  auto excludeButton = state.clusterExcludeButton.get();
+  const bool membershipKnown = trayFrame != nullptr;
   for (int i = 0; i < count; ++i) {
     FrameworkElement child{nullptr};
     try {
@@ -9705,15 +9758,26 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layout
     } catch (...) {
       continue;
     }
-    if (name != L"LaunchListButton" && name != L"TaskListButton") continue;
+    double actualNow = 0.0;
+    double actualTop = 0.0;
+    try {
+      const auto actual = child.ActualOffset();
+      actualNow = static_cast<double>(actual.x);
+      actualTop = static_cast<double>(actual.y);
+    } catch (...) {
+      continue;
+    }
+    if (membershipKnown) {
+      if (!IsClusterContentChild(child, actualNow, actualTop, widgetButton, trayFrame,
+                                 excludeButton)) {
+        continue;
+      }
+    } else if (name != L"LaunchListButton" && name != L"TaskListButton") {
+      continue;
+    }
     auto v = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(child);
     if (!v) continue;
     const double offsetNow = static_cast<double>(v.Offset().x);
-    double actualNow = 0.0;
-    try {
-      actualNow = static_cast<double>(child.ActualOffset().x);
-    } catch (...) {
-    }
     const double target = clusterLeft + (actualNow - layoutStart) - rootShift;
     uint64_t handle = 0;
     try {
@@ -9739,6 +9803,20 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layout
       }
       v.Offset({static_cast<float>(painted), v.Offset().y, v.Offset().z});
     } catch (...) {
+    }
+    // Trace arm for the members the 333 ms shell animation used to own (card 69): the app buttons
+    // were already visible in `rig:`, this line states what the other members - today the search
+    // cell - were given on the same frame.
+    if (g_layoutTraceEnabled && name != L"LaunchListButton" && name != L"TaskListButton") {
+      std::wstring className;
+      try {
+        className = std::wstring(winrt::get_class_name(child));
+      } catch (...) {
+      }
+      wchar_t row[256];
+      swprintf_s(row, L"rig-child: seg=%d cls=%s actual=%.2f from=%.2f to=%.2f painted=%.2f",
+                 state.rigSegId, className.c_str(), actualNow, start, target, painted);
+      AppendTextTrace(row);
     }
   }
 }
@@ -12200,6 +12278,12 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
       state.slideRepeater = taskbarFrameRepeater;
       state.slideTrayGrid = systemTrayFrameGrid;
       state.slideTrayHost = trayHost ? winrt::make_weak(trayHost) : winrt::weak_ref<FrameworkElement>{};
+      state.clusterWidgetButton =
+          widgetElement ? winrt::make_weak(widgetElement) : winrt::weak_ref<FrameworkElement>{};
+      state.clusterTrayFrame = winrt::make_weak(trayFrame);
+      state.clusterExcludeButton = startButtonSection && startButtonElement
+                                       ? winrt::make_weak(startButtonElement)
+                                       : winrt::weak_ref<FrameworkElement>{};
       state.traceRoot = xamlRootContent ? winrt::make_weak(xamlRootContent) : winrt::weak_ref<FrameworkElement>{};
       state.traceStartButton = startButtonElement ? winrt::make_weak(startButtonElement) : winrt::weak_ref<FrameworkElement>{};
       state.traceWidgetPanel = widgetMainView ? winrt::make_weak(widgetMainView) : winrt::weak_ref<FrameworkElement>{};

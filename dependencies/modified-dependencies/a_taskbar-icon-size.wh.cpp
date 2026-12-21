@@ -162,6 +162,13 @@ struct TaskbarState {
   winrt::weak_ref<FrameworkElement> slideRepeater;
   winrt::weak_ref<FrameworkElement> slideTrayHost;
   winrt::weak_ref<FrameworkElement> slideTrayGrid;
+  // Cluster membership for the per-child takeover (card 69), captured on every apply so the takeover
+  // drives the same children the width measurement counted (IsClusterContentChild): the widget
+  // button, the tray frame (its repeater host is excluded by containment) and the start button when
+  // the shell gave it a section of its own.
+  winrt::weak_ref<FrameworkElement> clusterWidgetButton;
+  winrt::weak_ref<FrameworkElement> clusterTrayFrame;
+  winrt::weak_ref<FrameworkElement> clusterExcludeButton;
   float repeaterNativeX{0.0f};
   bool repeaterNativeCaptured{false};
   // The fill's compositor objects are reused for the whole session (see win-dock-mod.cpp).
