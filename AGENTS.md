@@ -179,6 +179,11 @@ python tools/clean_dotlogs.py tmp/assembled-mod-used.cpp tmp/assembled-mod-used-
   - 机制最小实现：标准 AppBar 只预留工作区，让系统/应用自行计算最大化 bounds；不得直接伪造或覆盖最小化状态。必须处理最大化/还原/重复最大化、不同真实最大化 app；本机只有主屏3072×1920@200%，多显示器/其他分辨率未实测须如实标未验证。卸载或停用必须 `ABM_REMOVE` 恢复原生工作区（无额外预留时原生 work bottom 1796）。
   - 验收门禁可执行可复算：mod trace `dock-gap: … maxBottom=… pillTop=… pillBottom=… screenBottom=… gapTop=… gapBottom=… delta=… offsetY=… expectedGap=… result=OK|FAIL`（墙钟前缀）和/或 `python tools/check_dock_gap.py --trace … | --json … | --offset-y … --max-bottom … --pill-top … --pill-bottom … --screen-bottom …`，输出同名字段；PASS exit0，`gapTop≤0`、`delta>1`、`|gap−expectedGap|>1` 或测缺失均 FAIL exit非0。`--selftest` 必须覆盖合法等距+匹配 expected、相接、不等距、硬编码错误常量/offset不匹配、至少两个不同 offset（4/8 动态 expected8/16）与缺测。须真机改 `TaskbarOffsetY` 至少两次（如6→4→恢复6）验证窗口间距/门禁随设置联动，不改 TaskbarHeight/图标尺寸。
 
+- **R31 卡片与槽位必须同步（2026-12-22 用户指令）**：
+  - 每建一张任务卡，必须在**同一步**把执行槽位绑定到实际干活的 worker 会话（`update_card` 的 `slots`，槽位名取 `SLOTS.md`）；
+  - 开工前核对 `list_cards` 的 `slots` 与 `list_workers` 的挂卡是否一致；槽位为空或绑错会话的卡视为**未派工**，不得开工、不得验收；
+  - 换人、换阶段（dev → review）时同一步更新槽位，不许事后补。
+
 ---
 
 ## 3. 生成器里的正则：允许什么、禁止什么

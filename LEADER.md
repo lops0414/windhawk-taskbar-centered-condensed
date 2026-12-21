@@ -28,6 +28,8 @@
 - 同一文件链（`assembled-mod.cpp` 生成链、`mod-parts/*`、`dependencies/patches/*`）不要并行派两个 worker；并行任务要在简报里写清各自的文件边界。
 - 改依赖 mod 时简报必须包含「改 `dependencies/modified-dependencies/*.wh.cpp` 意图草稿 → `python tools/make_patch.py --write` 落 patch」这一步，否则 patch 会静默丢失。
 
+- **建卡即绑槽位**：`create_card` 之后立刻 `update_card` 绑定 `slots`（`dev` / `review` → 对应 worker 的 sessionId）；派工消息里的卡号必须与 `slots` 指向同一个会话；新开会话要先 `update_card` 再 `message_worker`。
+
 ## 验收
 
 按 `AGENTS.md` §4 验收链，缺一不算完成：
