@@ -62,6 +62,9 @@ struct TaskbarState {
   bool rigActive{false};      // a segment is on the Rendering clock right now
   int rigSegId{0};            // monotonic segment id for the per-frame `rig:` trace
   int64_t rigStartMs{0};
+  // Set when a segment is armed at apply time; the first rendered frame stamps rigStartMs so the
+  // 250 ms travel always starts on a displayed frame (rawP = 0) instead of at the apply timestamp.
+  bool rigStartPending{false};
   int64_t rigDurMs{0};
   // Start values (what was on screen when the segment began) and endpoint values (this segment's
   // model), all interpolated on the same cubic-bezier(0.16,1,0.30,1) by DriveRigFrame.

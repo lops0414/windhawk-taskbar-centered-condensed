@@ -2578,11 +2578,93 @@ bool g_renderBaseValid{false};
 void StopRenderTicker();
 void ReassertVerticalCarriers(TaskbarState& state, PCWSTR source);
 
+// Card #48 candidate C: the shell gives each cluster child its own 333 ms implicit Offset
+// animation, which is what makes the painted cluster trail the pill by up to a button width. Taking
+// the children over on the rig clock - same start, same rawP, same cubic-bezier - keeps one clock
+// and removes the second trajectory without touching duration or curve.
+struct ClusterChildTakeover {
+  uint64_t handle{0};
+  winrt::weak_ref<FrameworkElement> element;
+  double from{0.0};
+  bool hasFrom{false};
+};
+std::vector<ClusterChildTakeover> g_clusterTakeover;
+int g_clusterTakeoverSeg{-1};
+
+void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layoutStart,
+                          double rootShift, double eased) {
+  auto repeater = state.slideRepeater.get();
+  if (!repeater) return;
+  const bool newSegment = (g_clusterTakeoverSeg != state.rigSegId);
+  g_clusterTakeoverSeg = state.rigSegId;
+  size_t next = 0;
+  int count = 0;
+  try {
+    count = Media::VisualTreeHelper::GetChildrenCount(repeater);
+  } catch (...) {
+    return;
+  }
+  for (int i = 0; i < count; ++i) {
+    FrameworkElement child{nullptr};
+    try {
+      child = Media::VisualTreeHelper::GetChild(repeater, i).try_as<FrameworkElement>();
+    } catch (...) {
+      continue;
+    }
+    if (!child) continue;
+    std::wstring name;
+    try {
+      name = std::wstring(child.Name());
+    } catch (...) {
+      continue;
+    }
+    if (name != L"LaunchListButton" && name != L"TaskListButton") continue;
+    auto v = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(child);
+    if (!v) continue;
+    const double offsetNow = static_cast<double>(v.Offset().x);
+    double actualNow = 0.0;
+    try {
+      actualNow = static_cast<double>(child.ActualOffset().x);
+    } catch (...) {
+    }
+    const double target = clusterLeft + (actualNow - layoutStart) - rootShift;
+    uint64_t handle = 0;
+    try {
+      handle = reinterpret_cast<uint64_t>(winrt::get_abi(child));
+    } catch (...) {
+    }
+    if (newSegment || next >= g_clusterTakeover.size() || g_clusterTakeover[next].handle != handle) {
+      g_clusterTakeover.resize(next + 1);
+      g_clusterTakeover[next].handle = handle;
+      g_clusterTakeover[next].element = winrt::make_weak(child);
+      g_clusterTakeover[next].from = offsetNow;
+      g_clusterTakeover[next].hasFrom = true;
+    }
+    auto& entry = g_clusterTakeover[next];
+    entry.element = winrt::make_weak(child);
+    const double start = entry.hasFrom ? entry.from : target;
+    const double painted = start + (target - start) * eased;
+    ++next;
+    try {
+      v.StopAnimation(L"Offset");
+      if (auto ia = v.ImplicitAnimations()) {
+        ia.Remove(L"Offset");
+      }
+      v.Offset({static_cast<float>(painted), v.Offset().y, v.Offset().z});
+    } catch (...) {
+    }
+  }
+}
+
 // The single writer. One displayed frame: evaluate the clock, derive the three sections by the R22
 // packing rule, write every carrier once, absolutely. The only layout values read are the slots that
 // position the XAML elements (ActualOffset chain); nothing is fed back as time.
 void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
   if (!state.rigActive || !state.pillGeometry || state.rigDurMs <= 0) return;
+  if (state.rigStartPending) {
+    state.rigStartMs = nowMs;
+    state.rigStartPending = false;
+  }
   auto root = state.traceRoot.get();
   auto startButton = state.traceStartButton.get();
   auto grid = state.slideTrayGrid.get();
@@ -2609,6 +2691,10 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
   }
   const double layoutNow = LayoutLeftInRoot(startButton, root);
   const double rootShift = clusterLeft - layoutNow;
+  const double rawPForChildren = std::clamp(
+      static_cast<double>(nowMs - state.rigStartMs) / static_cast<double>(state.rigDurMs), 0.0, 1.0);
+  DriveClusterChildren(state, clusterLeft, layoutNow, rootShift,
+                       static_cast<double>(EaseDockSlide(static_cast<float>(rawPForChildren))));
   const double pillLocalOffset = pl - rootShift;
   g_probeRootShift.store(rootShift);
   g_probeClusterLeft.store(clusterLeft);
@@ -2701,6 +2787,7 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
         state.rigToClusterGap = state.rigPendClusterGap;
         state.rigToTrayWidth = state.rigPendTrayWidth;
         state.rigStartMs = nowMs;
+        state.rigStartPending = true;
         state.rigDurMs = kDockSlideMs;
         state.rigActive = true;
         ++state.rigSegId;
@@ -3075,6 +3162,7 @@ std::wstring TempPathFor(PCWSTR name) {
   GetTempPathW(MAX_PATH, dir);
   return std::wstring(dir) + name;
 }
+
 
 void FlushLayoutTrace() {
   if (g_layoutTraceRows.empty()) return;
@@ -5068,6 +5156,7 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
         state.rigPending = false;
         ++state.rigSegId;
         state.rigStartMs = segmentStart;
+        state.rigStartPending = true;
         state.rigDurMs = kDockSlideMs;
         state.rigFromLeft = from.left;
         state.rigFromWidth = from.width;
