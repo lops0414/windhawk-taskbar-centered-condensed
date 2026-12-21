@@ -184,6 +184,12 @@ python tools/clean_dotlogs.py tmp/assembled-mod-used.cpp tmp/assembled-mod-used-
   - 开工前核对 `list_cards` 的 `slots` 与 `list_workers` 的挂卡是否一致；槽位为空或绑错会话的卡视为**未派工**，不得开工、不得验收；
   - 换人、换阶段（dev → review）时同一步更新槽位，不许事后补。
 
+- **R32 指针类场景必须用真实注入输入（2026-12-22 用户指令；由卡 #68 的 2×2 实测追加）**：
+  - 任何「悬停 / 移出 / 图标间移动」类验收，指针位移必须用 `mouse_event`/`SendInput` 的真实注入（落点前先做一次 20–40 px 的短跳更稳），**禁用 `SetCursorPos`**：它只把光标图像挪过去，不足以触发任务栏 XAML 的 `PointerEntered`。同一臂、同一构建各测两次的实测：`SetCursorPos` 时按钮矩形内 **0 px** 变化，`mouse_event` 时 **4491–5006 px**（maxd 21–35）且出现缩略图预览弹窗。所以 `SetCursorPos` 得到的「Δ=0」只证明静止画面不抖，**不构成悬停 / 移出 / 图标间移动场景的覆盖**，该场景记**未验证**。
+  - 每个指针类场景必须附「悬停确实发生」的像素证据：指针所在按钮矩形内像素变化 **>0**（本机 96×100 按钮 4491–5006 px；预览弹窗 135k px，93% 落在弹窗框内，同尺寸左右平移 423 px 的对照框为 0%），并给 UIA 命中读数（指针落在 `Taskbar.TaskListButtonAutomationPeer` 的 `bounding_rectangle` 内）与 `GetCursorPos` 实测坐标；三者缺一即未验证。
+  - 预览 / 浮层窗口类名因构建而异：本机 26200 是 `Xaml_WindowedPopupClass`（标题「主机弹出窗口」）+ `ThumbnailDeviceHelperWnd`，**不存在** `TaskListThumbnailWnd`；不得用单一历史类名（`TaskListThumbnailWnd`、`*ToolTip*`）或某次 `find` 0 节点当「没有预览 / 没有视觉反馈」的否定证据。本机任务栏 XAML 岛不可 attach（`uwpspy attach` 只得到 HomeView 与文件资源管理器两个 WinUI3 根），UIA 命中是当前可用的命中臂。
+  - 报告必须写明驱动方式（注入 API、起点/落点物理坐标、短跳距离）与该场景「指针确实在目标上」的证据；缺任一按未验证处理。
+
 ---
 
 ## 3. 生成器里的正则：允许什么、禁止什么
