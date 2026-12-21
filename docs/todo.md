@@ -910,3 +910,29 @@ B 组四静态场景（各 1 次 10 s，`tmp/b-{idle,hold,leave,sweep}-1/`）`pl
 - **画面/属性对原生基线**（数据:`final4/unload120/snaps/*`、`final4/unload120/props/*`、`final4/unload120/unload-trace.txt` sha`4c0d1a0b…`；无mod原生`tmp/r66/finalaccept/native/full-4.png` sha`db8f77d2…`，该基线是在Stopped下重启explorer作对照，未作为修复手段）：卸载前`loaded-before.png`为自定义居中半透明胶囊；卸载后T+0.5/1/1.6/3.5/5/12s直至FINAL(120s)全部为全宽浅色原生任务栏，表面亮带在x300处y1824..1919共96行、完整浅色行同样1824..1919共96行，与native基线**逐项完全相同**。FINAL `f335e0b2…` 对native：任务栏上方y1796..1823 diff>15为0；任务栏带内抽样背景列x300/700/1000/1400/2400/2700/3000最大像素差均**0**；带内diff>15共17,039/380,928（4.47%）集中在动态内容区域（天气动画、应用图标活跃/高亮态、托盘IME图标、时钟数字——两份explorer不是同一应用/时间态），背景/药丸/圆角/宽度/高度/位置全同。raw props最终残稳：TaskbarFrame & BackgroundControl & SystemTrayFrameGrid & RootGrid act高均48dip、RootGrid/TrayGrid/TaskbarFrameRepeater RenderTransform全identity、SystemTrayFrame Height local48/Auto、ScreenEdgeStroke Height2/opacity1、traygrid RenderTransform已Clear回默认（native props native2中为(null) Default）、traystroke/trayscale等恢复OK；所有`undo-restore … outcome=OK`59条、无first failure。
 - **残余（如实上报，非阻断主修复，需后续裁定/处理）**：两个ExperienceToggleButton内层`ExperienceToggleButtonRootPanel`在真实原生基线外层LaunchListButton为45/44dip，而最终166635卸载残稳外层仍49/48dip（每个+4dip），raw get_properties显示内层Width local仍49/48；`ebdcd0f`尝试撤销时读回确实set44/45 readback44/45（trace两行`togglePanel isStart=… set=44/45 readback=…`），但随后shell/上游动态缩放重排又写回49/48；来源是上游a_taskbar动态缩放卸载guard/hook交互，不在本卡已解决项冒充零差异。可见背景/圆角/高度/托盘/时钟位置已原生，图标簇两按钮横向间距存在约4dip/按钮的次级差异，若需“所有属性逐一零差异”需另立fix修改上游a_taskbar unload恢复并重测。另uwpspy get_properties在某些attach时刻会把screen_rect.y缓存成旧窗口原点（Running时偶见y1824或卸载后旧y1796）；原始hit_test_point bounds、DPI-aware截图像素与Win32窗口矩形互相印证为准（截图表面y1824..1919，Win32窗在Stopped期top1824、Running top1796）。
 - **重新start后回归**（`tmp/r66/final4/reload/`与`fresh/`）：最终在线166635 Windhawk Running、explorer28280同PID重新加载mod；R30 workarea/DWM1772，ABM_NEW result=1+ABM_SETPOS target1772；R27稳态v-align OK dW/dC/dT0.25 dX0；R22 overlap全OK且紧排gaps10/10（启动/reload动画中pad-eq painted为过渡值且settled=0，未冒充settled，稳态由raw/pixel核对）；tray raw hit：caret x1705 w64、input x1769 w64、wifi x1841 w48、volume x1897 w48、battery x1953 w56、clock x2025 w137、showDesktop x2170 w24，y1796 h100 均各自自身框；背景空隙点1837/1893/1949/2017/2166全落TaskbarFrame(0,1796,2980,124)。真实点击：^弹系统托盘溢出窗/ Esc退；输入法中文↔英语经多次真实点击与raw hit证实并复位中文；Wi-Fi打开QuickSettings（UIA根Shell_TrayWnd暂时消失、像素面板出现）Esc恢复；空隙点击后底部条带像素diff0且无面板；fresh与reload均测。R#61 A管道在最终166635上重跑真实客户端套件9/9并用请求3恢复HWND0（`tmp/r66/final4/pipe-results.txt`）。最终状态Running、online166635=tmp/check-mod sha`8F5211d4…`、explorer28280/ShellHost33772 Responding、workarea1772/DWM底1772，无停止/坏构建留桌面。
+
+## 卡 #48 收尾：cluster 子项接管 + 段起点锚定（2026-12-22 复核通过，可收卡）
+
+- **修复提交**：`242db43 fix(dock): take cluster children over on the rig clock and start segments on the first frame`（已推 `origin/win26200`）。两处机制：
+  1. `DriveRigFrame` 每帧接管 `LaunchListButton` / `TaskListButton` 的 `Offset`：`StopAnimation("Offset")` + `ImplicitAnimations.Remove("Offset")`（保留 `Opacity`），用与药丸相同的 `rawP` / `cubic-bezier(0.16,1,0.30,1)` / 250 ms 逐帧绝对写。消除 shell 333 ms 隐式 Offset 动画造成的最多 24 dip 滞后；动效仍在（`rawP` 0→1 有中间帧）。
+  2. 段起点从「apply 时刻」改为「该段首个 `DriveRigFrame` 帧」：首帧 `rawP≈0`（此前 0.236–0.448，一帧吃掉约三分之一行程）；`kDockSlideMs`、曲线、`rawP` 公式未改，merge 语义不变。
+- **验收数字（复核口径）**：
+  - R26 四场景 12 次运行（idle/hover/out/move 各 3×10 s）相邻帧 Δ **0.000**，反向帧/整块跳变/多帧反弹全 0；
+  - R24 三轮：反向帧/孤立离群/多帧反弹全 0；段长按 trace `now=`（`rig-arm`→`rawP=1.000`）为 **253/257/250/252/252/251/250/250 ms**；像素边界 `pl/pr/width = 399.500 / 1136.500 / 737.000`，与 trace `rig:` 差 0.000；
+  - R21 三宽度 **785 / 833 / 881 dip**（`btn3b` 为 3 按钮态），`sum == dockWidth == painted` 差 0.00；
+  - R22 盒间隙 10.00、墨迹间隙实测 109.0–109.5（widget→cluster）/ 32–50（cluster→tray），`OVERLAP` 0 次，墨迹落在各自绘制区间内；
+  - R27 `dW/dC/dT/dX = 0.25/0.25/0.25/0.00`；
+  - R30 `TaskbarOffsetY` 6↔4 联动：offset6 → `12/12/1772`、offset4 → `8/8/1788`（`expectedGap = 2×|offsetY|`），真实最大化 DWM 底与 `appliedBottomPx` 一致；
+  - unload 还原：五元素 `Translation=0`、`RenderTransform=null`，原生 grid `2583 px = 1291.5 dip`（`1705 px` 是 mod 生效时位置），workarea 回 `3072×1824`，120 s 存活；reload 后同 explorer 复测；
+  - tray fresh/reload 六类元素命中分类一致、空隙均落 `TaskbarFrame`；
+  - 退出存活 120 s 通过（disable 通道：`Disabled=1` → 卸载 → 120 s 后 explorer/ShellHost 存活、workarea 1824 → `Disabled=0` reload）。
+- **leader 口径裁定（裁定，不是规则改写）**：
+  1. R24 的「段」按 trace 段计（`rig-arm` → `rawP=1.000`）；像素 motion-run（80–120 ms）只作诊断量——产品曲线前载 + 30 fps 尾巴亚像素，非跳帧；
+  2. 「整块跳变 = 0」只在**非动画状态**统计；段内 `pl/pr/width/rel` 同向同步运动不计；
+  3. hover 的「视觉反馈缺失」记**观察项**：确定证据是 A/B 截图 diff 522 px 全落在预览带与按钮之外；它不进 R26② 判据，位置锚点已由光标坐标 + UIA 矩形确认；
+  4. R22 的「同刻 ≤33 ms」本轮未达标，已注明，几何等式独立成立；
+  5. tray fresh/reload 场景不同（终端/任务管理器 vs DSH），只宣称命中分类一致，不宣称坐标一致。
+- **残留与后续**：unload 后 `uwpspy attach(pid=explorer)` 仍可用——`hit_test_point` 只给宿主 rect，还原读数必须 `get_properties`（供 #66 类回归使用）；「悬停无视觉反馈是否本 mod 副作用（`CustomizeTaskbarBackground` / `TaskbarBackgroundOpacity`）」列为待查，已由 leader 另开卡，不在 #48 内。
+- **线上最终构建**：`local@taskbar-dock-like_1.4.251_293616.dll`，**982,016 B**，sha256 `e3e987ee0829247c8a56ed227ee816a94a1a4773cebe5aaf7d6b37c80e6f03f0`；`Disabled=0`、Windhawk Running、workarea `3072×1772`（886 dip），`dock-gap` / `v-align` / `pad-eq` / `overlap` 四条门禁 OK（`dock-gap` wall `1797868955236`、`v-align` wall `1797869226341`、`overlap` wall `1797869226053`）。
+- **证据目录**：`tmp/c48-acc/`（R24/R26 + 交付闸门）、`tmp/c48-acc2/`（R21/R22/R27 + tray fresh）、`tmp/c48-acc3/`（unload/reload + disable 通道）、`tmp/c48-acc4/`（hover 取证、unload props、R30 联动、tray ts）、`tmp/a48-audit/`（`REPORT.md` 与 `REPORT-round3.md` 两份独立复核）。
+- **注意**：早期报告中的 400/1135/736、288/296/321/298/318 ms、「墨迹间隙 10.00」、tray 坐标一致等表述均已被复核更正，不要再引用旧值。
