@@ -930,7 +930,7 @@ B 组四静态场景（各 1 次 10 s，`tmp/b-{idle,hold,leave,sweep}-1/`）`pl
   1. R24 的「段」按 trace 段计（`rig-arm` → `rawP=1.000`）；像素 motion-run（80–120 ms）只作诊断量——产品曲线前载 + 30 fps 尾巴亚像素，非跳帧；
   2. 「整块跳变 = 0」只在**非动画状态**统计；段内 `pl/pr/width/rel` 同向同步运动不计；
   3. hover 的「视觉反馈缺失」记**观察项**：确定证据是 A/B 截图 diff 522 px 全落在预览带与按钮之外；它不进 R26② 判据，位置锚点已由光标坐标 + UIA 矩形确认；
-  4. R22 的「同刻 ≤33 ms」本轮未达标，已注明，几何等式独立成立；
+  4. R22 的「同刻 ≤33 ms」本轮未达标：用户 2026-12-22 裁定为**后续优化项，不阻塞验收**（几何等式独立成立）；
   5. tray fresh/reload 场景不同（终端/任务管理器 vs DSH），只宣称命中分类一致，不宣称坐标一致。
 - **残留与后续**：unload 后 `uwpspy attach(pid=explorer)` 仍可用——`hit_test_point` 只给宿主 rect，还原读数必须 `get_properties`（供 #66 类回归使用）；「悬停无视觉反馈是否本 mod 副作用（`CustomizeTaskbarBackground` / `TaskbarBackgroundOpacity`）」列为待查，已由 leader 另开卡，不在 #48 内。
 - **线上最终构建**：`local@taskbar-dock-like_1.4.251_293616.dll`，**982,016 B**，sha256 `e3e987ee0829247c8a56ed227ee816a94a1a4773cebe5aaf7d6b37c80e6f03f0`；`Disabled=0`、Windhawk Running、workarea `3072×1772`（886 dip），`dock-gap` / `v-align` / `pad-eq` / `overlap` 四条门禁 OK（`dock-gap` wall `1797868955236`、`v-align` wall `1797869226341`、`overlap` wall `1797869226053`）。

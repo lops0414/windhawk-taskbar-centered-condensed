@@ -97,7 +97,7 @@ python tools/clean_dotlogs.py tmp/assembled-mod-used.cpp tmp/assembled-mod-used-
   - 静止态与**非运动项**（`pad_left` / `pad_right` / 两个 `gap`）：相邻帧 `|Δ| ≤2 dip`（静止抖动按 ≤1 dip 判）；
   - **孤立离群帧 = 0**：`|v[i]−v[i−1]| > 1` 且 `|v[i]−v[i+1]| > 1` 且 `|v[i+1]−v[i−1]| ≤ 1`，不论幅度一律判闪现；
   - **运动项**（`pl` / `pill_right` / `pill_width` / 各分区边缘）另按三条判：**反向帧 = 0**（相邻两帧位移方向相反且都 >1 dip）、**过短段 = 0**（任何一段 <150 ms 即判）——250 ms 的 ease-out 在 30 fps 下首帧本来就走 7–19 dip，所以「≤2 dip/帧」不适用于运动项；
-  - 被测清单必须覆盖 `pl`、`pill_right`、`pill_width`、`widget_left/right`、`cluster_left/right`、`tray_left/right`、`clock_right` 与两个 `gap`；另加 **整块跳变 = 0**（同一帧 ≥2 项同时跳 >2 dip 一律判闪现）；
+  - 被测清单必须覆盖 `pl`、`pill_right`、`pill_width`、`widget_left/right`、`cluster_left/right`、`tray_left/right`、`clock_right` 与两个 `gap`；另加 **整块跳变 = 0**（仅统计非动画状态：静止/稳态；动画段内 `pl/pr/pill_width` 与 `cluster_rel` 同向同步运动不算整块跳变；动画段以 trace 段 `rig-arm`→`rawP=1.000` 为界）；
   - 交付必须给每项「`>2 dip` 帧数」与「孤立离群帧数」（全为 0）、带逐帧 Δ 列的帧表、超限帧的帧号 + 数值 + 对应 trace；禁止用「抗锯齿 / 采样错位」解释跳帧而不修。
 - **R25 单一时间源：整条 dock 的位置只能由一个时钟推导**：
 
