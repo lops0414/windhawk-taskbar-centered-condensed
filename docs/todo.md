@@ -1039,3 +1039,23 @@ B 组四静态场景（各 1 次 10 s，`tmp/b-{idle,hold,leave,sweep}-1/`）`pl
 - **方法结论**：**所有「末墨迹列」类指标必须先做持续性 / 形态学筛选**（本卡用「直段行墨迹行数 ≥60%」的门槛），否则托盘字形顶部那两三行会把药丸右缘的边界带偏 2 dip，看起来像 dock 位移。
 - **证据**：`tmp/r72-pointer/`（`REPORT.md`、`judge.json`/`judge.txt`、`evidence.json`、`padright-fix.tsv` 逐帧 old/new `pad_right`、`trace/*.txt` + `*.segments.json`、`alignment.tsv`、`trace_summary.tsv`、`metrics/*.csv`、`frames/<run>/` 7,035 帧、`SHA256SUMS.txt` 81 文件 + 19 帧目录摘要）；帧目录约 3.4 GB，未压缩保留。
 - **限制**：`SearchboxTaskbarMode=1`（只图标），搜索 label 展开态仍未覆盖；单机单屏 26200.10248；整块跳变的段边界按墙钟映射（±0.73 帧）。
+
+## 卡 #74 开始按钮快速开→关 24 dip 回抖：六种机制实测与布局时序缺陷（2026-12-22，停手收束）
+
+- **目标**：消除「快速开→关时开始按钮 24 dip 单帧回抖」。
+- **根因链**：shell 在段内 arrange 时把 `LayoutLeftInRoot(start)` 整体平移 **+24 dip**（实测 `layout = (rootWidth − clusterWidth)/2` 精确成立：clusterW 241→647.50、289→623.50、337→599.50），而我们的 per-child 写入发生在 arrange 之前，该帧画出来的是布局基值（实测 `layout + rootShift`），**拿不到 arrange 之后的可写回调**。所以「再准的目标/反解/二次写」都落不到那一帧。
+- **已试 6 种机制与实测判定**：
+  1. **A′ 目标冻结**（提交 `6ea171b`）：段首冻结每个 child 的 `to`、内部 reflow 才 retarget。30 fps 逐帧屏幕单帧 **14.32 / 29.83 / 24.62 dip**（f2b1/b2/b3），反向帧 1–2、多帧反弹 1；真实 app **31.61 / 27.77 / 30.84 dip** 且含 **17.6 dip 弹回**。判不合格。
+  2. **`d4b7b13` 布局空间修正**（rel/锚点改用开始按钮自身 `ActualOffset`）：稳态 `ttv == clusterLeft`（0.00 dip），段内 +24 跳变仍在。
+  3. **A″ 每帧载体反解**（`R = clusterLeft − repeaterX − L*`）：稳态 0，段内跳变帧 `dcl` 由 **−23.9 跳到 +0.1**（单帧 ≈24 dip），不合格。
+  4. **`LayoutUpdated` 二次写**（repeater 的 arrange 后回调里重写 child Offset + rootShift，绝对值）：探针 **0 行**触发 → 该回调不在 arrange 之后被调用，不可用。
+  5. **Composition hold 动画**（段首 250 ms 同曲线 `Vector3KeyFrameAnimation` + 段末 `Forever` hold，每帧绝对写作兜底）：layout 跳变帧仍出现 ≈24 dip 位移（−23.1→+0.8、−24→+2.35）⇒ **layout 基值优先级高于动画**，判死。
+  6. **前馈 predict**（`layoutUsed=(rootWidth−clusterW_target)/2`，两次：模型变化帧生效 / 延后 33 ms）：跳变帧 `dcl` **+24.00 / +29.53**（第 1 次）与 **+28.54 / +30.84**（第 2 次），两次都出现「预测早一帧」的反向 +24；n2b2 还留下 **+24 静态残差**（预测窗口关闭时 live 仍未等于预测值）。判死。
+- **关键数据**：跳变帧 `dcl` **−23.9 → +0.1**；快关屏幕单帧 **14.32 / 29.83 / 24.62 dip**，真实 app **31.61 / 27.77 / 30.84 dip**（含 **17.6 dip 弹回**）；自然对照开 **20.86**、关 **36.23 dip**。**早期报告里的「4.18–4.34 dip」是 `rig-child` 相邻行（中位 8 ms）的 `painted` 增量，不是 30 fps 屏幕单帧步长，已作废**；「logo 相对药丸左缘恒 380 px」是探测器恒等式（`logo_l ≡ pill_l + 380`），不构成证据。
+- **两个待决缺陷**：
+  1. **24 dip 单帧跳变（本卡停在这里，未修）**；
+  2. **`overlap-measured` 抓到加宽态真实重叠**：`cluster` 实测左缘 **553.3** 压进 `widget` 右缘 **567.5** = **重叠 14.2 dip**（另一试次 cluster 右缘 886.31 压 tray 左缘 876.5 = 9.81 dip）。旧 `overlap:` 打的是模型目标值，所以一直 `result=OK` 掩盖了它。这是**真 R22 违规、未修**。
+- **门禁现状**：`overlap-measured:`（三 section 的 `TransformToVisual` 实测矩形 + `dcl`/`dtr`，重叠时 `result=OVERLAP`）目前只在探针 diff 里（`tmp/c74/fix3/hold-probe.patch`），**未并进产品**；是否把 measured 门禁并入产品列为待用户决定。
+- **剩余设想（仅文字，未实施）**：① 把 cluster/widget/tray 统一到一个受控单一 carrier，从根上消掉多载体相位差；② 在 arrange 钩子（`SetWindowPos`/arrange hook）的同一调用栈内改写目标；③ 由我们驱动 shell 的布局目标（如设置 repeater 宽度）让 shell arrange 到我们的目标；④ 放弃 per-child 接管，只驱动药丸宽度/位置、cluster 相对布局交给 shell。**用户 2026-12-22 指示暂不开工**。
+- **当前线上**：`local@taskbar-dock-like_1.4.251_275682.dll`（由 `d4b7b13` 重建）、`Disabled=0`、Windhawk Running、workarea 886 dip、`ttv == clusterLeft`（577.50/577.50）；工作树干净、无未提交改动、未开新卡。
+- **证据**：`tmp/c74/fix3/hold-probe.patch`（`2ea9f6e1cb13`）、`tmp/c74/fix4/feedforward.patch`（`8e268b1c5b76`）、`tmp/c74/fix2/candidate-layout-rewrite.patch`（`34068f13ddf5`）、`tmp/c74/fix2/trials2/h1b*`、`tmp/c74/fix3/trials/m1b*`、`tmp/c74/fix4/trials/n1b*/n2b*` 同窗 trace；像素臂**未验证**（跟踪器不稳，未用于结论）。
