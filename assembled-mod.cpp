@@ -8053,6 +8053,7 @@ void AppendTextTrace(PCWSTR text) {
                               wcsncmp(text, L"overlap:", 8) == 0 || wcsncmp(text, L"lprobe:", 7) == 0 ||
                               wcsncmp(text, L"pad-eq:", 7) == 0 || wcsncmp(text, L"pillwrite:", 10) == 0 ||
                               vAlignTrace ||
+                              wcsncmp(text, L"overlap-measured:", 16) == 0 ||
                               wcsncmp(text, L"rig-anchor:", 11) == 0 ||
                               wcsncmp(text, L"rig-retarget:", 13) == 0 ||
                               wcsncmp(text, L"v-align-reassert:", 17) == 0 ||
@@ -13030,6 +13031,58 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
                trayRightNow, gapWidgetCluster, gapClusterTray, state.rigSegId,
                overlap ? L"OVERLAP" : L"OK");
     AppendTextTrace(row);
+  }
+  // R22 measured: the same three edges, but read from the drawn rects (TransformToVisual folds the
+  // composition offsets), so an overlap that the model endpoint hides still fails the gate. One line
+  // per apply; the target-value `overlap:` line above is kept unchanged for existing parsers.
+  {
+    auto rootEl = state.traceRoot.get();
+    auto startEl = state.traceStartButton.get();
+    auto panelEl = state.traceWidgetPanel.get();
+    auto gridEl = state.slideTrayGrid.get();
+    if (rootEl && startEl && panelEl && gridEl) {
+      RigSample r;
+      if (state.rigSegId > 0) {
+        r = RigSample{state.rigToLeft, state.rigToWidth, state.rigToPadding,
+                      state.rigToWidgetWidth, state.rigToWidgetGap, state.rigToClusterWidth,
+                      state.rigToClusterGap, state.rigToTrayWidth};
+      } else {
+        r = RigSample{nextLeft, nextWidth, nextPadding, nextWidgetWidth, nextWidgetGap,
+                      nextClusterWidth, nextClusterGap, nextTrayWidth};
+      }
+      double widgetDrawnL = 0.0;
+      double widgetW = 0.0;
+      double startDrawnL = 0.0;
+      double trayDrawnL = 0.0;
+      try {
+        auto ttvX = [&](FrameworkElement const& element) {
+          return static_cast<double>(element.TransformToVisual(rootEl)
+                                         .TransformPoint(
+                                             winrt::Windows::Foundation::Point{0.0f, 0.0f})
+                                         .X);
+        };
+        widgetDrawnL = ttvX(panelEl);
+        widgetW = static_cast<double>(panelEl.ActualWidth());
+        startDrawnL = ttvX(startEl);
+        trayDrawnL = ttvX(gridEl);
+      } catch (...) {
+      }
+      const double clusterLeftModel = r.left + r.padding + r.widgetWidth + r.widgetGap;
+      const double trayLeftModel = clusterLeftModel + r.clusterWidth + r.clusterGap;
+      const double clusterDrawnR = startDrawnL + r.clusterWidth;
+      const double trayDrawnR = trayDrawnL + r.trayWidth;
+      const double gap1 = startDrawnL - (widgetDrawnL + widgetW);
+      const double gap2 = trayDrawnL - clusterDrawnR;
+      const bool overlapMeasured = gap1 < -0.5 || gap2 < -0.5;
+      wchar_t row[448];
+      swprintf_s(row,
+                 L"overlap-measured: widget=[%.2f,%.2f] cluster=[%.2f,%.2f] tray=[%.2f,%.2f] "
+                 L"gaps=%.2f,%.2f cl=%.2f dcl=%.2f dtr=%.2f result=%s",
+                 widgetDrawnL, widgetDrawnL + widgetW, startDrawnL, clusterDrawnR, trayDrawnL,
+                 trayDrawnR, gap1, gap2, clusterLeftModel, startDrawnL - clusterLeftModel,
+                 trayDrawnL - trayLeftModel, overlapMeasured ? L"OVERLAP" : L"OK");
+      AppendTextTrace(row);
+    }
   }
   EmitVAlignGate();
   g_applyStyleSuccessCount++;
