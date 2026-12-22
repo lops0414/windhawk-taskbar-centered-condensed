@@ -367,6 +367,22 @@ struct TaskbarState {
   // were inside the dead zone (<1 dip) and wrote nothing.
   int rigHoldApplies{0};
   int rigSkipApplies{0};
+  // Card 74 A': the dock's absolute horizontal anchor. rootShift(t) is derived from our own clock
+  // (rigAnchorRootShift + clusterLeft(t) - rigAnchorClusterLeft) instead of the live layout, and the
+  // per-child takeover targets are frozen against rigAnchorLayoutStart plus each child's layout
+  // position relative to the start button. A shell re-arrangement that shifts the whole cluster no
+  // longer moves the painted dock; only a real internal re-layout retargets a child.
+  bool rigAnchorValid{false};
+  double rigAnchorLayoutStart{0.0};
+  double rigAnchorClusterLeft{0.0};
+  double rigAnchorRootShift{0.0};
+  int rigAnchorId{0};
+  int64_t rigLastRetargetMs{0};
+  int rigRetargetCount{0};
+  // One settle frame after the shell's own 333 ms arrangement animation had time to land: the
+  // painted children are compared against the live relative layout there, once per segment.
+  int64_t rigSettleAtMs{0};
+  bool rigSettleChecked{false};
   // Elements the rig writes. Captured before the first segment is armed.
   winrt::weak_ref<FrameworkElement> traceStartButton;
   winrt::weak_ref<FrameworkElement> traceRoot;
@@ -8037,6 +8053,8 @@ void AppendTextTrace(PCWSTR text) {
                               wcsncmp(text, L"overlap:", 8) == 0 || wcsncmp(text, L"lprobe:", 7) == 0 ||
                               wcsncmp(text, L"pad-eq:", 7) == 0 || wcsncmp(text, L"pillwrite:", 10) == 0 ||
                               vAlignTrace ||
+                              wcsncmp(text, L"rig-anchor:", 11) == 0 ||
+                              wcsncmp(text, L"rig-retarget:", 13) == 0 ||
                               wcsncmp(text, L"v-align-reassert:", 17) == 0 ||
                               wcsncmp(text, L"trayY:", 6) == 0 || wcsncmp(text, L"trayY-assert:", 13) == 0 ||
                               wcsncmp(text, L"dock-gap:", 9) == 0 || wcsncmp(text, L"dock-gap-worker:", 16) == 0 ||
@@ -9712,22 +9730,83 @@ void ReassertVerticalCarriers(TaskbarState& state, PCWSTR source);
 // names the shell happened to use for the first version. The search cell is a
 // Taskbar.TaskbarExtensionElement and was left on the shell's 333 ms animation, which bounced it
 // inside an otherwise steady cluster.
+//
+// Card #74 candidate A': the shell also re-arranges the whole cluster inside the repeater while a
+// segment runs - measured on this shell as every child and the start button shifting by the same
+// +24 dip in one frame during a quick open. Reading ActualOffset() as the target on every frame made
+// the painted children chase that carrier shift, and the root shift jumped with it, which is the
+// start button bounce. The anchor separates the two: rootShift(t) follows our own clock only, and
+// each child's target is the anchored start-button layout plus the child's layout position
+// *relative* to the start button, frozen at the segment start (and on a pending handover). A pure
+// carrier shift leaves the relative layout untouched and therefore moves nothing; a real internal
+// re-arrangement (>=1 dip) retargets that child from its current painted offset with a fresh 250 ms
+// ease on the same curve.
 struct ClusterChildTakeover {
   uint64_t handle{0};
   winrt::weak_ref<FrameworkElement> element;
   double from{0.0};
-  bool hasFrom{false};
+  double rel{0.0};
+  double to{0.0};
+  int64_t easeStartMs{0};
+  bool hasData{false};
+  bool reportedMismatch{false};
 };
 std::vector<ClusterChildTakeover> g_clusterTakeover;
 int g_clusterTakeoverSeg{-1};
 
+constexpr size_t kClusterRetargetMaxPerSegment = 4;
+constexpr int64_t kClusterRetargetMinGapMs = 50;
+
+// Anchor (re)build: align rootShift and the frozen child targets with the live layout once. This is
+// the only place the shell's absolute layout is used; ordinary segments and pending handovers keep
+// the anchor, so the painted dock never jumps with the shell's carrier.
+void EstablishDockAnchor(TaskbarState& state, double clusterLeft, double layoutStart, PCWSTR reason) {
+  state.rigAnchorLayoutStart = layoutStart;
+  state.rigAnchorClusterLeft = clusterLeft;
+  state.rigAnchorRootShift = clusterLeft - layoutStart;
+  state.rigAnchorValid = true;
+  state.rigLastRetargetMs = 0;
+  state.rigRetargetCount = 0;
+  ++state.rigAnchorId;
+  for (auto& entry : g_clusterTakeover) {
+    entry.hasData = false;
+    entry.reportedMismatch = false;
+  }
+  if (g_layoutTraceEnabled) {
+    wchar_t row[256];
+    swprintf_s(row,
+               L"rig-anchor: id=%d reason=%s L=%.2f clusterLeft0=%.2f rootShift0=%.2f children=%zu",
+               state.rigAnchorId, reason, layoutStart, clusterLeft, state.rigAnchorRootShift,
+               g_clusterTakeover.size());
+    AppendTextTrace(row);
+  }
+}
+
+// True while a child retarget ease still runs: the render ticker has to stay bound for it even after
+// the rig segment itself landed.
+bool ClusterChildrenSettling(int64_t nowMs) {
+  for (auto const& entry : g_clusterTakeover) {
+    if (entry.hasData && nowMs - entry.easeStartMs < kDockSlideMs) return true;
+  }
+  return false;
+}
+
 void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layoutStart,
-                          double rootShift, double eased) {
+                          double rootShift, int64_t nowMs, double rawP) {
+  (void)clusterLeft;
+  (void)rootShift;
   auto repeater = state.slideRepeater.get();
   if (!repeater) return;
   const bool newSegment = (g_clusterTakeoverSeg != state.rigSegId);
   g_clusterTakeoverSeg = state.rigSegId;
-  size_t next = 0;
+  if (newSegment) {
+    state.rigRetargetCount = 0;
+    state.rigLastRetargetMs = 0;
+    g_clusterTakeover.erase(
+        std::remove_if(g_clusterTakeover.begin(), g_clusterTakeover.end(),
+                       [](ClusterChildTakeover& entry) { return entry.element.get() == nullptr; }),
+        g_clusterTakeover.end());
+  }
   int count = 0;
   try {
     count = Media::VisualTreeHelper::GetChildrenCount(repeater);
@@ -9778,24 +9857,70 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layout
     auto v = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(child);
     if (!v) continue;
     const double offsetNow = static_cast<double>(v.Offset().x);
-    const double target = clusterLeft + (actualNow - layoutStart) - rootShift;
     uint64_t handle = 0;
     try {
       handle = reinterpret_cast<uint64_t>(winrt::get_abi(child));
     } catch (...) {
     }
-    if (newSegment || next >= g_clusterTakeover.size() || g_clusterTakeover[next].handle != handle) {
-      g_clusterTakeover.resize(next + 1);
-      g_clusterTakeover[next].handle = handle;
-      g_clusterTakeover[next].element = winrt::make_weak(child);
-      g_clusterTakeover[next].from = offsetNow;
-      g_clusterTakeover[next].hasFrom = true;
+    size_t slot = g_clusterTakeover.size();
+    for (size_t j = 0; j < g_clusterTakeover.size(); ++j) {
+      if (g_clusterTakeover[j].handle == handle) {
+        slot = j;
+        break;
+      }
     }
-    auto& entry = g_clusterTakeover[next];
+    if (slot == g_clusterTakeover.size()) {
+      ClusterChildTakeover created;
+      created.handle = handle;
+      g_clusterTakeover.push_back(std::move(created));
+      slot = g_clusterTakeover.size() - 1;
+    }
+    auto& entry = g_clusterTakeover[slot];
     entry.element = winrt::make_weak(child);
-    const double start = entry.hasFrom ? entry.from : target;
-    const double painted = start + (target - start) * eased;
-    ++next;
+    const double relLive = actualNow - layoutStart;
+    if (newSegment || !entry.hasData) {
+      entry.rel = relLive;
+      entry.to = state.rigAnchorLayoutStart + relLive;
+      entry.from = offsetNow;
+      entry.easeStartMs = state.rigStartMs;
+      entry.hasData = true;
+      entry.reportedMismatch = false;
+    } else if (std::abs(relLive - entry.rel) >= 1.0) {
+      // The shell changed this child's position inside the cluster (or inserted a child): retarget
+      // from the current painted value so the screen stays continuous. The absolute carrier shift
+      // alone never reaches this branch because rel is shift-invariant.
+      const double dRel = relLive - entry.rel;
+      const double newTo = state.rigAnchorLayoutStart + relLive;
+      const bool canRestart =
+          state.rigRetargetCount < static_cast<int>(kClusterRetargetMaxPerSegment) &&
+          (state.rigLastRetargetMs == 0 ||
+           nowMs - state.rigLastRetargetMs >= kClusterRetargetMinGapMs);
+      entry.rel = relLive;
+      entry.to = newTo;
+      if (canRestart) {
+        entry.from = offsetNow;
+        entry.easeStartMs = nowMs;
+        state.rigLastRetargetMs = nowMs;
+        ++state.rigRetargetCount;
+      }
+      if (g_layoutTraceEnabled) {
+        wchar_t row[256];
+        swprintf_s(row,
+                   L"rig-retarget: seg=%d idx=%d name=%s dRel=%.2f fromL=%.2f toL=%.2f rawP=%.3f "
+                   L"restart=%d n=%d",
+                   state.rigSegId, i, name.c_str(), dRel, entry.from, entry.to, rawP,
+                   canRestart ? 1 : 0, state.rigRetargetCount);
+        AppendTextTrace(row);
+      }
+    }
+    const double localP =
+        state.rigDurMs > 0
+            ? std::clamp(static_cast<double>(nowMs - entry.easeStartMs) /
+                             static_cast<double>(kDockSlideMs),
+                         0.0, 1.0)
+            : 1.0;
+    const double easedLocal = static_cast<double>(EaseDockSlide(static_cast<float>(localP)));
+    const double painted = entry.from + (entry.to - entry.from) * easedLocal;
     try {
       v.StopAnimation(L"Offset");
       if (auto ia = v.ImplicitAnimations()) {
@@ -9815,8 +9940,40 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layout
       }
       wchar_t row[256];
       swprintf_s(row, L"rig-child: seg=%d cls=%s actual=%.2f from=%.2f to=%.2f painted=%.2f",
-                 state.rigSegId, className.c_str(), actualNow, start, target, painted);
+                 state.rigSegId, className.c_str(), actualNow, entry.from, entry.to, painted);
       AppendTextTrace(row);
+    }
+  }
+  // Settle check (card 74): one frame after the shell's own arrangement animation had time to land,
+  // every taken-over child has to sit on the target its live relative layout implies. A mismatch is
+  // reported, never compensated.
+  if (!state.rigActive && !state.rigSettleChecked && state.rigSettleAtMs > 0 &&
+      nowMs >= state.rigSettleAtMs) {
+    state.rigSettleChecked = true;
+    for (auto& entry : g_clusterTakeover) {
+      if (!entry.hasData || entry.reportedMismatch) continue;
+      if (nowMs - entry.easeStartMs < kDockSlideMs) continue;
+      auto element = entry.element.get();
+      if (!element) continue;
+      double paintedNow = 0.0;
+      double targetLive = 0.0;
+      try {
+        auto visual =
+            winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(element);
+        if (!visual) continue;
+        paintedNow = static_cast<double>(visual.Offset().x);
+        targetLive = state.rigAnchorLayoutStart +
+                     (static_cast<double>(element.ActualOffset().x) - layoutStart);
+      } catch (...) {
+        continue;
+      }
+      if (std::abs(paintedNow - targetLive) > 0.5) {
+        entry.reportedMismatch = true;
+        wchar_t row[192];
+        swprintf_s(row, L"rig-child: settle-mismatch seg=%d painted=%.2f target=%.2f d=%.2f",
+                   state.rigSegId, paintedNow, targetLive, paintedNow - targetLive);
+        AppendTextTrace(row);
+      }
     }
   }
 }
@@ -9825,8 +9982,15 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layout
 // packing rule, write every carrier once, absolutely. The only layout values read are the slots that
 // position the XAML elements (ActualOffset chain); nothing is fed back as time.
 void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
-  if (!state.rigActive || !state.pillGeometry || state.rigDurMs <= 0) return;
-  if (state.rigStartPending) {
+  // Keep writing while a child retarget ease still runs, even after the rig segment itself landed:
+  // the target freeze below means the segment no longer has to stay open for it.
+  const bool settling = ClusterChildrenSettling(nowMs);
+  const bool settleDue =
+      !state.rigSettleChecked && state.rigSettleAtMs > 0 && nowMs >= state.rigSettleAtMs;
+  if ((!state.rigActive || !state.pillGeometry || state.rigDurMs <= 0) && !settling && !settleDue) {
+    return;
+  }
+  if (state.rigActive && state.rigStartPending) {
     state.rigStartMs = nowMs;
     state.rigStartPending = false;
   }
@@ -9855,11 +10019,16 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
     }
   }
   const double layoutNow = LayoutLeftInRoot(startButton, root);
-  const double rootShift = clusterLeft - layoutNow;
+  // Card 74 A': the absolute horizontal position comes from our own clock, anchored once. The live
+  // layout only feeds the relative per-child check inside DriveClusterChildren; it never moves the
+  // root shift, so a shell re-arrangement cannot shift the painted dock.
+  if (!state.rigAnchorValid) {
+    EstablishDockAnchor(state, clusterLeft, layoutNow, L"first");
+  }
+  const double rootShift = state.rigAnchorRootShift + (clusterLeft - state.rigAnchorClusterLeft);
   const double rawPForChildren = std::clamp(
       static_cast<double>(nowMs - state.rigStartMs) / static_cast<double>(state.rigDurMs), 0.0, 1.0);
-  DriveClusterChildren(state, clusterLeft, layoutNow, rootShift,
-                       static_cast<double>(EaseDockSlide(static_cast<float>(rawPForChildren))));
+  DriveClusterChildren(state, clusterLeft, layoutNow, rootShift, nowMs, rawPForChildren);
   const double pillLocalOffset = pl - rootShift;
   g_probeRootShift.store(rootShift);
   g_probeClusterLeft.store(clusterLeft);
@@ -9927,10 +10096,12 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
                        gridVisual.Offset().z});
   }
 
-  if (nowMs - state.rigStartMs >= state.rigDurMs) {
+  if (state.rigActive && nowMs - state.rigStartMs >= state.rigDurMs) {
     // Segment finished. The frame above already landed on the endpoint; nothing more is written for
     // it. If a newer model arrived while it ran, that model starts its own segment from here.
     state.rigActive = false;
+    state.rigSettleAtMs = nowMs + 400;
+    state.rigSettleChecked = false;
     if (state.rigPending) {
       state.rigPending = false;
       if (std::abs(state.rigPendLeft - state.rigToLeft) >= 1.0 ||
@@ -9989,7 +10160,11 @@ void OnRenderingTick(winrt::Windows::Foundation::IInspectable const&,
   for (auto& entry : g_taskbarStates) {
     ReassertVerticalCarriers(entry.second, L"render");
     DriveRigFrame(entry.second, now);
-    if (entry.second.rigActive) anyActive = true;
+    if (entry.second.rigActive || ClusterChildrenSettling(now) ||
+        (!entry.second.rigSettleChecked && entry.second.rigSettleAtMs > 0 &&
+         now >= entry.second.rigSettleAtMs && now - entry.second.rigSettleAtMs < 2000)) {
+      anyActive = true;
+    }
   }
   if (!anyActive) StopRenderTicker();
 }
@@ -12315,6 +12490,9 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
         // Dead zone: a model that moved less than 1 dip in pill left AND width is not a new
         // segment and writes nothing. A visual the shell reset (visualsHold false) is rewritten
         // once without moving.
+        // Card 74 A': a shell reset is the only situation where the absolute anchor is rebuilt
+        // from the live layout; ordinary segments and pending handovers keep it.
+        if (!visualsHold) state.rigAnchorValid = false;
         rigArmed = true;
         RigSample from;
         if (rigEverArmed) {
