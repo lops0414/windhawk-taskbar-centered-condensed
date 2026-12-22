@@ -19,6 +19,19 @@ param(
     [string]$Architecture = '64'
 )
 
+# Read-only sanity check, run on every invocation: the shell only treats a .lnk as an
+# IShellLink when lnkfile carries IsShortcut (empty REG_SZ). Without it every shortcut on
+# the machine fails with ERROR_NO_ASSOCIATION 1155, so a deploy that silently continues
+# leaves the user with a broken desktop. Never repairs anything - the fix is a deliberate
+# privileged write, see AGENTS.md R33.
+$lnkKey = Get-Item 'Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Classes\lnkfile' -ErrorAction SilentlyContinue
+$lnkNames = if ($lnkKey) { $lnkKey.GetValueNames() } else { @() }
+if (-not ($lnkNames -contains 'IsShortcut')) {
+    $lnkWarning = 'deploy: HKCR\lnkfile IsShortcut missing (read-only check; fix manually per AGENTS.md R33)'
+    Write-Warning $lnkWarning
+    "$(Get-Date -Format o) $lnkWarning" | Add-Content (Join-Path $env:TEMP 'windock-deploy-prewarn.log')
+}
+
 # Test helper: ending the engine session unloads the engine from every process it is in
 # (see service.cpp), which is the only way to observe the mod's unload path without killing
 # explorer. Driven by a marker file, so the normal deploy path is untouched:

@@ -190,6 +190,12 @@ python tools/clean_dotlogs.py tmp/assembled-mod-used.cpp tmp/assembled-mod-used-
   - 预览 / 浮层窗口类名因构建而异：本机 26200 是 `Xaml_WindowedPopupClass`（标题「主机弹出窗口」）+ `ThumbnailDeviceHelperWnd`，**不存在** `TaskListThumbnailWnd`；不得用单一历史类名（`TaskListThumbnailWnd`、`*ToolTip*`）或某次 `find` 0 节点当「没有预览 / 没有视觉反馈」的否定证据。本机任务栏 XAML 岛不可 attach（`uwpspy attach` 只得到 HomeView 与文件资源管理器两个 WinUI3 根），UIA 命中是当前可用的命中臂。
   - 报告必须写明驱动方式（注入 API、起点/落点物理坐标、短跳距离）与该场景「指针确实在目标上」的证据；缺任一按未验证处理。
 
+- **R33 不得动 `lnkfile` / `.lnk` 关联（2026-12-22 P0 事故后追加）**：
+  - 任何脚本、工具、诊断步骤**禁止**删除、重命名、覆盖 `HKCR\lnkfile` 及其子键（`CLSID` / `shellex` / `NeverShowExt` / `IsShortcut`），也禁止删 `.lnk` 的默认值或 `HKCU\Software\Classes\lnkfile`；
+  - `IsShortcut` 的唯一正确形态是**空 REG_SZ**（写成 `1` / `yes` 与缺失同效，都会让 `.lnk` 报 `ERROR_NO_ASSOCIATION 1155`）；需要检查时只读、只 `Write-Warning`，**不得自动修**；
+  - 修复必须走最小写入：`New-ItemProperty -Path 'HKLM:\SOFTWARE\Classes\lnkfile' -Name 'IsShortcut' -Value '' -PropertyType String -Force`，**禁止**用 `Remove-Item -Recurse` / `reg delete` 重建键（会连带删掉 `CLSID` / `shellex` / `NeverShowExt`，那时 `.lnk` 连 `IShellLink` 解析都不成立）；
+  - 事故背景（2026-12-22 约 09:46–10:00）：机器级 `IsShortcut` 丢失导致全系统 `.lnk` 失效，根因**未确认**；本仓代码经清查无任何 `HKCR` / `Software\Classes` 写入（`tools/deploy_windhawk.ps1` 只写 `HKLM:\SOFTWARE\Windhawk\…`；`mod-parts` 仅两处 `RegOpenKeyExW(..., KEY_READ, ...)` 只读查询：`mod-parts/top-level-variables.cpp:9`、`mod-parts/utils-apply-style-helpers.cpp:11`）。详见 `docs/todo.md` §10.1。
+
 ---
 
 ## 3. 生成器里的正则：允许什么、禁止什么

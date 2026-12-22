@@ -1,6 +1,6 @@
 # todo.md — WinDock 项目状态
 
-> 规范与铁律见 `AGENTS.md`（R1–R30、验收链 §4、recipe §5、陷阱 §6）。本文件只记**当前状态、待办、已冻结项、
+> 规范与铁律见 `AGENTS.md`（R1–R33、验收链 §4、recipe §5、陷阱 §6）。本文件只记**当前状态、待办、已冻结项、
 > 已否决路线、关键基线、代码导航、术语、取舍、事故档案与里程碑**；逐轮调试过程不再保留，过程证据在 commit
 > message 与 `tmp/`（gitignore）里。
 
@@ -378,6 +378,76 @@ clusterWidth = repeater 子项跨度：337（1 窗）/ 385（2 窗）/ 433（3 �
 | 关程序后簇回弹 24 dip | 模型 `offsetTaskbar` 在 shell 布局动画中途被采样（−46 → −70 → −46） | 段内冻结目标（现由 R25 单一时钟统一） |
 | 托盘命中与绘制差 46 dip | 只改 composition offset，命中的 layout 矩形不动 | 输入走 host `Translation`、涂装走 grid `RenderTransform`（§5.4） |
 | 药丸宽度被算窄 / 托盘出界 | `dockWidth` 未为领先 widget 预留宽度；簇宽度取到 0 值 | R21 硬等式 + 实测四项宽度 |
+| `.lnk` 全系统失效（`ERROR_NO_ASSOCIATION` 1155） | 机器级 `HKLM\SOFTWARE\Classes\lnkfile\IsShortcut` 丢失（**根因未确认**）；`lnkfile` 没有 `shell\open\command`，缺 `IsShortcut` 时 shell 不走 `IShellLink` 解析，转而找不存在的 open 命令 | R33：禁止动 `lnkfile` / `.lnk`；只读告警、不自动修；修复只用最小 `New-ItemProperty` 写空 REG_SZ；部署脚本每次运行做只读断言 |
+
+### 10.1 P0 事故：`.lnk` 全系统失效（2026-12-22）
+
+**时间线**：09:46:18 之后 `lnkfile` 上的 `IsShortcut` 已不在（与 09:47:28 的重启相邻，先后关系未确认）→
+约 10:00 用户暴露「所有快捷方式打不开、双击 1155」。对端会话先写 `HKCU\Software\Classes\lnkfile\IsShortcut`
+（空 REG_SZ）作应急；本会话随后补回机器级值。
+
+**根因**：`HKLM\SOFTWARE\Classes\lnkfile` 缺 `IsShortcut`。该值让 shell 把 `.lnk` 当 `IShellLink` 解析；
+缺失时 shell 退回文件关联，去读 `lnkfile\shell\open\command`，而该键**本来就不存在**：
+
+```
+HKCR\lnkfile\shell\open\command exists? -> False
+ftype lnkfile -> File type 'lnkfile' not found or no open command associated with it.
+```
+
+于是每次执行 `.lnk` 都得到 `ERROR_NO_ASSOCIATION (1155)`。`IsShortcut` 写成 `1` / `yes` 与缺失同效——
+shell 只判「值存在」，不看内容；正确形态是**空 REG_SZ**。**该值由谁删除仍未确认**；本仓清查见下。
+
+**修复动作**（唯一写入，空 REG_SZ，不提权重建键、不动 HKCU 应急值）：
+
+```powershell
+New-ItemProperty -Path 'HKLM:\SOFTWARE\Classes\lnkfile' -Name 'IsShortcut' -Value '' -PropertyType String -Force
+```
+
+通道：临时给 `tools/deploy_windhawk.ps1` 加标记分支（`%TEMP%\windock-lnkfix.txt`）→ 计划任务 `WindhawkDeploy`
+提权执行 → 分支把 `GetValueNames()` 与 `GetValue('IsShortcut')` 长度写 `%TEMP%\windock-lnkfix.log` 后 `exit 0`；
+取证后 `git checkout -- tools/deploy_windhawk.ps1` 还原，临时分支**未提交**。
+
+**修复前后 `GetValueNames()` 原文**：
+
+| 视图 | 修复前 | 修复后 |
+| --- | --- | --- |
+| `HKLM\SOFTWARE\Classes\lnkfile` | `,EditFlags,FriendlyTypeName,NeverShowExt` | `,EditFlags,FriendlyTypeName,NeverShowExt,IsShortcut` |
+| `HKCR\lnkfile`（合并视图） | `,EditFlags,FriendlyTypeName,IsShortcut,NeverShowExt` | `,EditFlags,FriendlyTypeName,IsShortcut,NeverShowExt` |
+| `HKCU\Software\Classes\lnkfile` | `IsShortcut`（对端应急值，len 0） | 未改动 |
+
+`HKCR` 修复前已含 `IsShortcut` 来自 HKCU 应急值合并——所以**修复前自测就已 `exit=0`**，机器级修复的意义是
+不再依赖单用户 HKCU 应急值（其他用户 / 新用户仍会 1155）。
+
+提权分支日志（`%TEMP%\windock-lnkfix.log`）：`has-IsShortcut=True`、`IsShortcut-length=0`、`IsShortcut-kind=String`；
+`WindhawkDeploy` 的 `LastTaskResult=0`。子键完整：`lnkfile\CLSID` 默认值仍
+`{00021401-0000-0000-C000-000000000046}`，`shellex` / `tabsets` / `NeverShowExt` 均在。
+
+**自测**（`WScript.Shell` 建临时 `.lnk` → `Start-Process` → 等退出）：
+
+```
+exit=0
+```
+
+**任务栏固定项解析**：`…\User Pinned\TaskBar\Microsoft Edge.lnk` →
+`TargetPath=C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`、`Arguments=--profile-directory=Default`
+（只解析，未启动 Edge）。
+
+**本仓清查结论：无任何 `HKCR` / `Software\Classes` 写入**。
+
+| 位置 | 内容 |
+| --- | --- |
+| `tools/deploy_windhawk.ps1` | 只写 `HKLM:\SOFTWARE\Windhawk\Engine\Mods\local@taskbar-dock-like…`（`Set-ItemProperty`：行 52/53/64/132/173/182/183/189） |
+| `mod-parts/top-level-variables.cpp:9` | `RegOpenKeyExW(HKEY_CURRENT_USER, …\Explorer\Advanced, 0, KEY_READ, &hKey)` + `RegQueryValueExW(L"TaskbarAl")`，只读 |
+| `mod-parts/utils-apply-style-helpers.cpp:11` | 同上形状，读 `TaskbarDa`，`KEY_READ`，只读 |
+| 全仓 `RegSetValueEx` / `RegCreateKeyEx` / `RegDeleteValue` / `RegDeleteKey` / `RegSaveKey` | **0 处** |
+| `reference/ilo.wh.cpp:18639` | `RegGetValueW(HKEY_CLASSES_ROOT, ext, L"PerceivedType", RRF_RT_REG_SZ…)`，只读，且是未跟踪的参考文件 |
+
+**硬化措施**：`AGENTS.md` 新增 R33（禁止动 `lnkfile` / `.lnk`；只读告警不自动修；修复只走最小 `New-ItemProperty`）；
+`tools/deploy_windhawk.ps1` 开头加只读断言——每次运行检查 `HKLM:\SOFTWARE\Classes\lnkfile` 的 `GetValueNames()`
+是否含 `IsShortcut`，缺失时 `Write-Warning` 并追加一行到 `%TEMP%\windock-deploy-prewarn.log`，**不写任何注册表值**。
+
+证据：`tmp/p0-lnk/`（`01-before.txt` / `02-before-edge.txt` / `03-after.txt` / `04-selftest.txt` /
+`05-after-edge.txt` / `06-online.txt`）。
 
 ---
 
