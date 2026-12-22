@@ -9760,10 +9760,14 @@ constexpr int64_t kClusterRetargetMinGapMs = 50;
 // Anchor (re)build: align rootShift and the frozen child targets with the live layout once. This is
 // the only place the shell's absolute layout is used; ordinary segments and pending handovers keep
 // the anchor, so the painted dock never jumps with the shell's carrier.
-void EstablishDockAnchor(TaskbarState& state, double clusterLeft, double layoutStart, PCWSTR reason) {
-  state.rigAnchorLayoutStart = layoutStart;
+void EstablishDockAnchor(TaskbarState& state, double clusterLeft, double layoutStartTtv,
+                         double startOwnX, PCWSTR reason) {
+  // The child targets are expressed against the start button's own layout offset, not against the
+  // summed layout: LayoutLeftInRoot also folds in the repeater's own layout shift, and freezing
+  // that shift into `rel` left the painted cluster one repeater shift off the model (5.62 dip).
+  state.rigAnchorLayoutStart = startOwnX;
   state.rigAnchorClusterLeft = clusterLeft;
-  state.rigAnchorRootShift = clusterLeft - layoutStart;
+  state.rigAnchorRootShift = clusterLeft - layoutStartTtv;
   state.rigAnchorValid = true;
   state.rigLastRetargetMs = 0;
   state.rigRetargetCount = 0;
@@ -9775,9 +9779,10 @@ void EstablishDockAnchor(TaskbarState& state, double clusterLeft, double layoutS
   if (g_layoutTraceEnabled) {
     wchar_t row[256];
     swprintf_s(row,
-               L"rig-anchor: id=%d reason=%s L=%.2f clusterLeft0=%.2f rootShift0=%.2f children=%zu",
-               state.rigAnchorId, reason, layoutStart, clusterLeft, state.rigAnchorRootShift,
-               g_clusterTakeover.size());
+               L"rig-anchor: id=%d reason=%s L=%.2f layoutTtv=%.2f clusterLeft0=%.2f "
+               L"rootShift0=%.2f children=%zu",
+               state.rigAnchorId, reason, startOwnX, layoutStartTtv, clusterLeft,
+               state.rigAnchorRootShift, g_clusterTakeover.size());
     AppendTextTrace(row);
   }
 }
@@ -9791,7 +9796,7 @@ bool ClusterChildrenSettling(int64_t nowMs) {
   return false;
 }
 
-void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layoutStart,
+void DriveClusterChildren(TaskbarState& state, double clusterLeft, double startOwnX,
                           double rootShift, int64_t nowMs, double rawP) {
   (void)clusterLeft;
   (void)rootShift;
@@ -9877,7 +9882,7 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layout
     }
     auto& entry = g_clusterTakeover[slot];
     entry.element = winrt::make_weak(child);
-    const double relLive = actualNow - layoutStart;
+    const double relLive = actualNow - startOwnX;
     if (newSegment || !entry.hasData) {
       entry.rel = relLive;
       entry.to = state.rigAnchorLayoutStart + relLive;
@@ -9963,7 +9968,7 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double layout
         if (!visual) continue;
         paintedNow = static_cast<double>(visual.Offset().x);
         targetLive = state.rigAnchorLayoutStart +
-                     (static_cast<double>(element.ActualOffset().x) - layoutStart);
+                     (static_cast<double>(element.ActualOffset().x) - startOwnX);
       } catch (...) {
         continue;
       }
@@ -10022,13 +10027,14 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
   // Card 74 A': the absolute horizontal position comes from our own clock, anchored once. The live
   // layout only feeds the relative per-child check inside DriveClusterChildren; it never moves the
   // root shift, so a shell re-arrangement cannot shift the painted dock.
+  const double startOwnX = static_cast<double>(startButton.ActualOffset().x);
   if (!state.rigAnchorValid) {
-    EstablishDockAnchor(state, clusterLeft, layoutNow, L"first");
+    EstablishDockAnchor(state, clusterLeft, layoutNow, startOwnX, L"first");
   }
   const double rootShift = state.rigAnchorRootShift + (clusterLeft - state.rigAnchorClusterLeft);
   const double rawPForChildren = std::clamp(
       static_cast<double>(nowMs - state.rigStartMs) / static_cast<double>(state.rigDurMs), 0.0, 1.0);
-  DriveClusterChildren(state, clusterLeft, layoutNow, rootShift, nowMs, rawPForChildren);
+  DriveClusterChildren(state, clusterLeft, startOwnX, rootShift, nowMs, rawPForChildren);
   const double pillLocalOffset = pl - rootShift;
   g_probeRootShift.store(rootShift);
   g_probeClusterLeft.store(clusterLeft);
