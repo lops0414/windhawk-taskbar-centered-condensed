@@ -152,22 +152,9 @@ struct TaskbarState {
   // were inside the dead zone (<1 dip) and wrote nothing.
   int rigHoldApplies{0};
   int rigSkipApplies{0};
-  // Card 74 A': the dock's absolute horizontal anchor. rootShift(t) is derived from our own clock
-  // (rigAnchorRootShift + clusterLeft(t) - rigAnchorClusterLeft) instead of the live layout, and the
-  // per-child takeover targets are frozen against rigAnchorLayoutStart plus each child's layout
-  // position relative to the start button. A shell re-arrangement that shifts the whole cluster no
-  // longer moves the painted dock; only a real internal re-layout retargets a child.
-  bool rigAnchorValid{false};
-  double rigAnchorLayoutStart{0.0};
-  double rigAnchorClusterLeft{0.0};
-  double rigAnchorRootShift{0.0};
-  int rigAnchorId{0};
-  int64_t rigLastRetargetMs{0};
-  int rigRetargetCount{0};
-  // One settle frame after the shell's own 333 ms arrangement animation had time to land: the
-  // painted children are compared against the live relative layout there, once per segment.
-  int64_t rigSettleAtMs{0};
-  bool rigSettleChecked{false};
+  // Last RenderingTime timestamp passed to DriveRigFrame for the active segment, so a synchronous
+  // LayoutUpdated pass in the same frame evaluates the clock at the exact same instant.
+  int64_t rigLastRenderMs{0};
   // Elements the rig writes. Captured before the first segment is armed.
   winrt::weak_ref<FrameworkElement> traceStartButton;
   winrt::weak_ref<FrameworkElement> traceRoot;
@@ -176,6 +163,7 @@ struct TaskbarState {
   winrt::weak_ref<FrameworkElement> traceRootGrid;
   winrt::weak_ref<FrameworkElement> traceBackgroundFill;
   winrt::weak_ref<FrameworkElement> slideRepeater;
+  winrt::weak_ref<FrameworkElement> slideTrayFrame;
   winrt::weak_ref<FrameworkElement> slideTrayHost;
   winrt::weak_ref<FrameworkElement> slideTrayGrid;
   // Cluster membership for the per-child takeover (card 69), captured on every apply so the takeover

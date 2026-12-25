@@ -367,22 +367,9 @@ struct TaskbarState {
   // were inside the dead zone (<1 dip) and wrote nothing.
   int rigHoldApplies{0};
   int rigSkipApplies{0};
-  // Card 74 A': the dock's absolute horizontal anchor. rootShift(t) is derived from our own clock
-  // (rigAnchorRootShift + clusterLeft(t) - rigAnchorClusterLeft) instead of the live layout, and the
-  // per-child takeover targets are frozen against rigAnchorLayoutStart plus each child's layout
-  // position relative to the start button. A shell re-arrangement that shifts the whole cluster no
-  // longer moves the painted dock; only a real internal re-layout retargets a child.
-  bool rigAnchorValid{false};
-  double rigAnchorLayoutStart{0.0};
-  double rigAnchorClusterLeft{0.0};
-  double rigAnchorRootShift{0.0};
-  int rigAnchorId{0};
-  int64_t rigLastRetargetMs{0};
-  int rigRetargetCount{0};
-  // One settle frame after the shell's own 333 ms arrangement animation had time to land: the
-  // painted children are compared against the live relative layout there, once per segment.
-  int64_t rigSettleAtMs{0};
-  bool rigSettleChecked{false};
+  // Last RenderingTime timestamp passed to DriveRigFrame for the active segment, so a synchronous
+  // LayoutUpdated pass in the same frame evaluates the clock at the exact same instant.
+  int64_t rigLastRenderMs{0};
   // Elements the rig writes. Captured before the first segment is armed.
   winrt::weak_ref<FrameworkElement> traceStartButton;
   winrt::weak_ref<FrameworkElement> traceRoot;
@@ -391,6 +378,7 @@ struct TaskbarState {
   winrt::weak_ref<FrameworkElement> traceRootGrid;
   winrt::weak_ref<FrameworkElement> traceBackgroundFill;
   winrt::weak_ref<FrameworkElement> slideRepeater;
+  winrt::weak_ref<FrameworkElement> slideTrayFrame;
   winrt::weak_ref<FrameworkElement> slideTrayHost;
   winrt::weak_ref<FrameworkElement> slideTrayGrid;
   // Cluster membership for the per-child takeover (card 69), captured on every apply so the takeover
@@ -8056,6 +8044,8 @@ void AppendTextTrace(PCWSTR text) {
                               wcsncmp(text, L"overlap-measured:", 16) == 0 ||
                               wcsncmp(text, L"rig-anchor:", 11) == 0 ||
                               wcsncmp(text, L"rig-retarget:", 13) == 0 ||
+                              wcsncmp(text, L"layout-sync:", 12) == 0 ||
+                              wcsncmp(text, L"tray-size:", 10) == 0 ||
                               wcsncmp(text, L"v-align-reassert:", 17) == 0 ||
                               wcsncmp(text, L"trayY:", 6) == 0 || wcsncmp(text, L"trayY-assert:", 13) == 0 ||
                               wcsncmp(text, L"dock-gap:", 9) == 0 || wcsncmp(text, L"dock-gap-worker:", 16) == 0 ||
@@ -9556,6 +9546,73 @@ void LogAllSettings() {
 std::atomic<int> g_applyStyleSuccessCount{0};
 FrameworkElement g_trayFrameCentered{nullptr};
 winrt::event_token g_trayFrameLayoutToken{};
+FrameworkElement g_trayFrameSizeWatched{nullptr};
+winrt::event_token g_trayFrameSizeToken{};
+FrameworkElement g_trayGridSizeWatched{nullptr};
+winrt::event_token g_trayGridSizeToken{};
+void OnTraySizeChanged(winrt::Windows::Foundation::IInspectable const&,
+                       winrt::Windows::UI::Xaml::SizeChangedEventArgs const& args);
+void UnbindTraySizeHandlers() {
+  if (g_trayFrameSizeWatched) {
+    try {
+      if (g_trayFrameSizeToken) {
+        g_trayFrameSizeWatched.SizeChanged(g_trayFrameSizeToken);
+        AppendTextTrace(L"unload-clean: trayFrame.SizeChanged unsubscribed");
+      }
+    } catch (winrt::hresult_error const& e) {
+      wchar_t line[224];
+      swprintf_s(line, L"unload-clean: trayFrame.SizeChanged detach hr=0x%08X no-throw continue",
+                 static_cast<unsigned>(e.code().value));
+      AppendTextTrace(line);
+    } catch (...) {
+      AppendTextTrace(L"unload-clean: trayFrame.SizeChanged detach exception no-throw continue");
+    }
+    g_trayFrameSizeToken = {};
+    g_trayFrameSizeWatched = nullptr;
+  }
+  if (g_trayGridSizeWatched) {
+    try {
+      if (g_trayGridSizeToken) {
+        g_trayGridSizeWatched.SizeChanged(g_trayGridSizeToken);
+        AppendTextTrace(L"unload-clean: trayGrid.SizeChanged unsubscribed");
+      }
+    } catch (winrt::hresult_error const& e) {
+      wchar_t line[224];
+      swprintf_s(line, L"unload-clean: trayGrid.SizeChanged detach hr=0x%08X no-throw continue",
+                 static_cast<unsigned>(e.code().value));
+      AppendTextTrace(line);
+    } catch (...) {
+      AppendTextTrace(L"unload-clean: trayGrid.SizeChanged detach exception no-throw continue");
+    }
+    g_trayGridSizeToken = {};
+    g_trayGridSizeWatched = nullptr;
+  }
+}
+void EnsureTraySizeHandlers(FrameworkElement const& trayFrame,
+                            FrameworkElement const& trayGrid) {
+  if (trayFrame && (g_trayFrameSizeWatched != trayFrame || !g_trayFrameSizeToken)) {
+    if (g_trayFrameSizeWatched && g_trayFrameSizeToken) {
+      try {
+        g_trayFrameSizeWatched.SizeChanged(g_trayFrameSizeToken);
+      } catch (winrt::hresult_error const&) {
+        // Previous tray frame may already be gone; dropping its token is safe.
+      }
+    }
+    g_trayFrameSizeWatched = trayFrame;
+    g_trayFrameSizeToken = trayFrame.SizeChanged({&OnTraySizeChanged});
+  }
+  if (trayGrid && (g_trayGridSizeWatched != trayGrid || !g_trayGridSizeToken)) {
+    if (g_trayGridSizeWatched && g_trayGridSizeToken) {
+      try {
+        g_trayGridSizeWatched.SizeChanged(g_trayGridSizeToken);
+      } catch (winrt::hresult_error const&) {
+        // Previous tray grid may already be gone; dropping its token is safe.
+      }
+    }
+    g_trayGridSizeWatched = trayGrid;
+    g_trayGridSizeToken = trayGrid.SizeChanged({&OnTraySizeChanged});
+  }
+}
 void UnbindTrayFrameCentered() {
   if (g_trayFrameCentered) {
     try {
@@ -9694,9 +9751,13 @@ struct RigSample {
   double left, width, padding, widgetWidth, widgetGap, clusterWidth, clusterGap, trayWidth;
 };
 RigSample EvalRig(TaskbarState const& state, int64_t nowMs) {
-  const double p = state.rigDurMs > 0
-      ? std::clamp(static_cast<double>(nowMs - state.rigStartMs) / static_cast<double>(state.rigDurMs), 0.0, 1.0)
-      : 1.0;
+  const double p = state.rigStartPending
+      ? 0.0
+      : (state.rigDurMs > 0
+             ? std::clamp(static_cast<double>(nowMs - state.rigStartMs) /
+                              static_cast<double>(state.rigDurMs),
+                          0.0, 1.0)
+             : 1.0);
   const double e = static_cast<double>(EaseDockSlide(static_cast<float>(p)));
   auto lerp = [e](double from, double to) { return from + (to - from) * e; };
   RigSample out;
@@ -9722,109 +9783,21 @@ bool g_renderBaseValid{false};
 void StopRenderTicker();
 void ReassertVerticalCarriers(TaskbarState& state, PCWSTR source);
 
-// Card #48 candidate C: the shell gives each cluster child its own 333 ms implicit Offset
-// animation, which is what makes the painted cluster trail the pill by up to a button width. Taking
-// the children over on the rig clock - same start, same rawP, same cubic-bezier - keeps one clock
-// and removes the second trajectory without touching duration or curve.
-//
-// Card #69: the set is the cluster's contents (IsClusterContentChild), not the two app-button class
-// names the shell happened to use for the first version. The search cell is a
-// Taskbar.TaskbarExtensionElement and was left on the shell's 333 ms animation, which bounced it
-// inside an otherwise steady cluster.
-//
-// Card #74 candidate A': the shell also re-arranges the whole cluster inside the repeater while a
-// segment runs - measured on this shell as every child and the start button shifting by the same
-// +24 dip in one frame during a quick open. Reading ActualOffset() as the target on every frame made
-// the painted children chase that carrier shift, and the root shift jumped with it, which is the
-// start button bounce. The anchor separates the two: rootShift(t) follows our own clock only, and
-// each child's target is the anchored start-button layout plus the child's layout position
-// *relative* to the start button, frozen at the segment start (and on a pending handover). A pure
-// carrier shift leaves the relative layout untouched and therefore moves nothing; a real internal
-// re-arrangement (>=1 dip) retargets that child from its current painted offset with a fresh 250 ms
-// ease on the same curve.
-struct ClusterChildTakeover {
-  uint64_t handle{0};
-  winrt::weak_ref<FrameworkElement> element;
-  double from{0.0};
-  double rel{0.0};
-  double to{0.0};
-  int64_t easeStartMs{0};
-  bool hasData{false};
-  bool reportedMismatch{false};
-};
-std::vector<ClusterChildTakeover> g_clusterTakeover;
-int g_clusterTakeoverSeg{-1};
-
-constexpr size_t kClusterRetargetMaxPerSegment = 4;
-constexpr int64_t kClusterRetargetMinGapMs = 50;
-
-// Anchor (re)build: align rootShift and the frozen child targets with the live layout once. This is
-// the only place the shell's absolute layout is used; ordinary segments and pending handovers keep
-// the anchor, so the painted dock never jumps with the shell's carrier.
-void EstablishDockAnchor(TaskbarState& state, double clusterLeft, double layoutStartTtv,
-                         double startOwnX, PCWSTR reason) {
-  // The child targets are expressed against the start button's own layout offset, not against the
-  // summed layout: LayoutLeftInRoot also folds in the repeater's own layout shift, and freezing
-  // that shift into `rel` left the painted cluster one repeater shift off the model (5.62 dip).
-  state.rigAnchorLayoutStart = startOwnX;
-  state.rigAnchorClusterLeft = clusterLeft;
-  state.rigAnchorRootShift = clusterLeft - layoutStartTtv;
-  state.rigAnchorValid = true;
-  state.rigLastRetargetMs = 0;
-  state.rigRetargetCount = 0;
-  ++state.rigAnchorId;
-  for (auto& entry : g_clusterTakeover) {
-    entry.hasData = false;
-    entry.reportedMismatch = false;
-  }
-  if (g_layoutTraceEnabled) {
-    wchar_t row[256];
-    swprintf_s(row,
-               L"rig-anchor: id=%d reason=%s L=%.2f layoutTtv=%.2f clusterLeft0=%.2f "
-               L"rootShift0=%.2f children=%zu",
-               state.rigAnchorId, reason, startOwnX, layoutStartTtv, clusterLeft,
-               state.rigAnchorRootShift, g_clusterTakeover.size());
-    AppendTextTrace(row);
-  }
-}
-
-// True while a child retarget ease still runs: the render ticker has to stay bound for it even after
-// the rig segment itself landed.
-bool ClusterChildrenSettling(int64_t nowMs) {
-  for (auto const& entry : g_clusterTakeover) {
-    if (entry.hasData && nowMs - entry.easeStartMs < kDockSlideMs) return true;
-  }
-  return false;
-}
-
-void DriveClusterChildren(TaskbarState& state, double clusterLeft, double startOwnX,
-                          double rootShift, int64_t nowMs, double rawP) {
-  (void)clusterLeft;
-  (void)rootShift;
+// Cluster child takeover (cards #48 / #69): the shell gives every cluster child its own 333 ms
+// implicit Offset animation, which makes the painted cluster trail the pill or drift on open/close.
+// Removing only the implicit Offset animation (keeping Opacity) and keeping each child's Visual
+// Offset locked to its live ActualOffset lets RootGrid carry 100% of the smooth 250 ms slide on
+// the single rig clock, with zero discrepancy between Visual.Offset and XAML layout at rest and
+// zero stale +24 dip offset left behind on newly realized buttons (such as Windows Terminal).
+void DriveClusterChildren(TaskbarState& state, bool emitTrace) {
   auto repeater = state.slideRepeater.get();
   if (!repeater) return;
-  const bool newSegment = (g_clusterTakeoverSeg != state.rigSegId);
-  g_clusterTakeoverSeg = state.rigSegId;
-  if (newSegment) {
-    state.rigRetargetCount = 0;
-    state.rigLastRetargetMs = 0;
-    g_clusterTakeover.erase(
-        std::remove_if(g_clusterTakeover.begin(), g_clusterTakeover.end(),
-                       [](ClusterChildTakeover& entry) { return entry.element.get() == nullptr; }),
-        g_clusterTakeover.end());
-  }
   int count = 0;
   try {
     count = Media::VisualTreeHelper::GetChildrenCount(repeater);
   } catch (...) {
     return;
   }
-  // Membership, not a class list: the search button is a Taskbar.TaskbarExtensionElement just like
-  // the tray's repeater host, so selecting by class would drive the tray. IsClusterContentChild is
-  // the rule the cluster width is measured with. Without the tray frame reference that rule cannot
-  // tell the two apart, and driving the tray host would fight the tray's own translation, so only
-  // the app buttons are taken over until the next apply refreshes the reference - they are always
-  // cluster contents.
   auto trayFrame = state.clusterTrayFrame.get();
   auto widgetButton = state.clusterWidgetButton.get();
   auto excludeButton = state.clusterExcludeButton.get();
@@ -9862,83 +9835,23 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double startO
     }
     auto v = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(child);
     if (!v) continue;
-    const double offsetNow = static_cast<double>(v.Offset().x);
-    uint64_t handle = 0;
-    try {
-      handle = reinterpret_cast<uint64_t>(winrt::get_abi(child));
-    } catch (...) {
-    }
-    size_t slot = g_clusterTakeover.size();
-    for (size_t j = 0; j < g_clusterTakeover.size(); ++j) {
-      if (g_clusterTakeover[j].handle == handle) {
-        slot = j;
-        break;
-      }
-    }
-    if (slot == g_clusterTakeover.size()) {
-      ClusterChildTakeover created;
-      created.handle = handle;
-      g_clusterTakeover.push_back(std::move(created));
-      slot = g_clusterTakeover.size() - 1;
-    }
-    auto& entry = g_clusterTakeover[slot];
-    entry.element = winrt::make_weak(child);
-    const double relLive = actualNow - startOwnX;
-    if (newSegment || !entry.hasData) {
-      entry.rel = relLive;
-      entry.to = state.rigAnchorLayoutStart + relLive;
-      entry.from = offsetNow;
-      entry.easeStartMs = state.rigStartMs;
-      entry.hasData = true;
-      entry.reportedMismatch = false;
-    } else if (std::abs(relLive - entry.rel) >= 1.0) {
-      // The shell changed this child's position inside the cluster (or inserted a child): retarget
-      // from the current painted value so the screen stays continuous. The absolute carrier shift
-      // alone never reaches this branch because rel is shift-invariant.
-      const double dRel = relLive - entry.rel;
-      const double newTo = state.rigAnchorLayoutStart + relLive;
-      const bool canRestart =
-          state.rigRetargetCount < static_cast<int>(kClusterRetargetMaxPerSegment) &&
-          (state.rigLastRetargetMs == 0 ||
-           nowMs - state.rigLastRetargetMs >= kClusterRetargetMinGapMs);
-      entry.rel = relLive;
-      entry.to = newTo;
-      if (canRestart) {
-        entry.from = offsetNow;
-        entry.easeStartMs = nowMs;
-        state.rigLastRetargetMs = nowMs;
-        ++state.rigRetargetCount;
-      }
-      if (g_layoutTraceEnabled) {
-        wchar_t row[256];
-        swprintf_s(row,
-                   L"rig-retarget: seg=%d idx=%d name=%s dRel=%.2f fromL=%.2f toL=%.2f rawP=%.3f "
-                   L"restart=%d n=%d",
-                   state.rigSegId, i, name.c_str(), dRel, entry.from, entry.to, rawP,
-                   canRestart ? 1 : 0, state.rigRetargetCount);
-        AppendTextTrace(row);
-      }
-    }
-    const double localP =
-        state.rigDurMs > 0
-            ? std::clamp(static_cast<double>(nowMs - entry.easeStartMs) /
-                             static_cast<double>(kDockSlideMs),
-                         0.0, 1.0)
-            : 1.0;
-    const double easedLocal = static_cast<double>(EaseDockSlide(static_cast<float>(localP)));
-    const double painted = entry.from + (entry.to - entry.from) * easedLocal;
+    const auto cur = v.Offset();
+    const float targetX = static_cast<float>(actualNow);
     try {
       v.StopAnimation(L"Offset");
       if (auto ia = v.ImplicitAnimations()) {
-        ia.Remove(L"Offset");
+        if (ia.HasKey(L"Offset")) {
+          ia.Remove(L"Offset");
+        }
       }
-      v.Offset({static_cast<float>(painted), v.Offset().y, v.Offset().z});
+      // Always write targetX after StopAnimation: stopping a running implicit animation freezes the
+      // visual at its mid-flight position even if cur.x (base value read above) already matched.
+      v.Offset({targetX, cur.y, cur.z});
     } catch (...) {
+      // Visual may have been disconnected mid-pass.
     }
-    // Trace arm for the members the 333 ms shell animation used to own (card 69): the app buttons
-    // were already visible in `rig:`, this line states what the other members - today the search
-    // cell - were given on the same frame.
-    if (g_layoutTraceEnabled && name != L"LaunchListButton" && name != L"TaskListButton") {
+    if (emitTrace && g_layoutTraceEnabled && name != L"LaunchListButton" &&
+        name != L"TaskListButton") {
       std::wstring className;
       try {
         className = std::wstring(winrt::get_class_name(child));
@@ -9946,69 +9859,57 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double startO
       }
       wchar_t row[256];
       swprintf_s(row, L"rig-child: seg=%d cls=%s actual=%.2f from=%.2f to=%.2f painted=%.2f",
-                 state.rigSegId, className.c_str(), actualNow, entry.from, entry.to, painted);
+                 state.rigSegId, className.c_str(), actualNow, static_cast<double>(cur.x),
+                 actualNow, actualNow);
       AppendTextTrace(row);
-    }
-  }
-  // Settle check (card 74): one frame after the shell's own arrangement animation had time to land,
-  // every taken-over child has to sit on the target its live relative layout implies. A mismatch is
-  // reported, never compensated.
-  if (!state.rigActive && !state.rigSettleChecked && state.rigSettleAtMs > 0 &&
-      nowMs >= state.rigSettleAtMs) {
-    state.rigSettleChecked = true;
-    for (auto& entry : g_clusterTakeover) {
-      if (!entry.hasData || entry.reportedMismatch) continue;
-      if (nowMs - entry.easeStartMs < kDockSlideMs) continue;
-      auto element = entry.element.get();
-      if (!element) continue;
-      double paintedNow = 0.0;
-      double targetLive = 0.0;
-      try {
-        auto visual =
-            winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(element);
-        if (!visual) continue;
-        paintedNow = static_cast<double>(visual.Offset().x);
-        targetLive = state.rigAnchorLayoutStart +
-                     (static_cast<double>(element.ActualOffset().x) - startOwnX);
-      } catch (...) {
-        continue;
-      }
-      if (std::abs(paintedNow - targetLive) > 0.5) {
-        entry.reportedMismatch = true;
-        wchar_t row[192];
-        swprintf_s(row, L"rig-child: settle-mismatch seg=%d painted=%.2f target=%.2f d=%.2f",
-                   state.rigSegId, paintedNow, targetLive, paintedNow - targetLive);
-        AppendTextTrace(row);
-      }
     }
   }
 }
 
-// The single writer. One displayed frame: evaluate the clock, derive the three sections by the R22
-// packing rule, write every carrier once, absolutely. The only layout values read are the slots that
-// position the XAML elements (ActualOffset chain); nothing is fed back as time.
-void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
-  // Keep writing while a child retarget ease still runs, even after the rig segment itself landed:
-  // the target freeze below means the segment no longer has to stay open for it.
-  const bool settling = ClusterChildrenSettling(nowMs);
-  const bool settleDue =
-      !state.rigSettleChecked && state.rigSettleAtMs > 0 && nowMs >= state.rigSettleAtMs;
-  if ((!state.rigActive || !state.pillGeometry || state.rigDurMs <= 0) && !settling && !settleDue) {
+extern std::atomic<bool> g_forceApplyOnce;
+bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorName, bool fast);
+std::atomic<bool> g_immediateLayoutApplyQueued{false};
+
+void ScheduleImmediateLayoutApply(std::wstring const& monitorName) {
+  if (g_unloading || g_backgroundWorkersTerminal.load()) return;
+  if (g_immediateLayoutApplyQueued.exchange(true)) return;
+  auto queue = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+  if (!queue) {
+    g_immediateLayoutApplyQueued = false;
     return;
   }
-  if (state.rigActive && state.rigStartPending) {
-    state.rigStartMs = nowMs;
-    state.rigStartPending = false;
+  std::wstring mon = monitorName;
+  const bool enqueued = queue.TryEnqueue([mon] {
+    g_immediateLayoutApplyQueued = false;
+    if (g_unloading || g_backgroundWorkersTerminal.load()) return;
+    auto it = g_taskbarStates.find(mon);
+    if (it == g_taskbarStates.end()) return;
+    auto root = it->second.traceRoot.get();
+    if (!root) return;
+    g_forceApplyOnce = true;
+    ApplyStyle(root, mon, false);
+  });
+  if (!enqueued) {
+    g_immediateLayoutApplyQueued = false;
   }
+}
+
+// Writes every horizontal carrier once, absolutely, from a single RigSample evaluated on our clock.
+// Shared by DriveRigFrame (Rendering tick) and synchronous LayoutUpdated / SizeChanged compensation
+// so shell re-arrangements never expose a one-frame jump or tray invasion before the next tick.
+bool WriteHorizontalCarriers(TaskbarState& state, RigSample const& r, bool emitTrace,
+                             int64_t nowMs) {
   auto root = state.traceRoot.get();
   auto startButton = state.traceStartButton.get();
   auto grid = state.slideTrayGrid.get();
   auto host = state.traceWidgetHost.get();
   auto panel = state.traceWidgetPanel.get();
   auto rootGridElement = state.traceRootGrid.get();
-  if (!root || !startButton || !grid || !rootGridElement) return;
+  if (!root || !startButton || !grid || !rootGridElement || !state.pillGeometry ||
+      !state.pillShapeVisual || !state.pillBorderGeometry) {
+    return false;
+  }
 
-  const RigSample r = EvalRig(state, nowMs);
   const double pl = r.left;
   const double pw = r.width;
   const double widgetLeft = pl + r.padding;
@@ -10018,33 +9919,23 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
   const double trayLeft = clusterRight + r.clusterGap;
   const double trayRight = trayLeft + r.trayWidth;
 
-  LogLayoutProbe(0);
-  if (g_layoutTraceEnabled) {
-    if (auto queue = winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
-      queue.TryEnqueue([] { LogLayoutProbe(2); });
-    }
-  }
   const double layoutNow = LayoutLeftInRoot(startButton, root);
-  // Card 74 A': the absolute horizontal position comes from our own clock, anchored once. The live
-  // layout only feeds the relative per-child check inside DriveClusterChildren; it never moves the
-  // root shift, so a shell re-arrangement cannot shift the painted dock.
-  const double startOwnX = static_cast<double>(startButton.ActualOffset().x);
-  if (!state.rigAnchorValid) {
-    EstablishDockAnchor(state, clusterLeft, layoutNow, startOwnX, L"first");
-  }
-  const double rootShift = state.rigAnchorRootShift + (clusterLeft - state.rigAnchorClusterLeft);
-  const double rawPForChildren = std::clamp(
-      static_cast<double>(nowMs - state.rigStartMs) / static_cast<double>(state.rigDurMs), 0.0, 1.0);
-  DriveClusterChildren(state, clusterLeft, startOwnX, rootShift, nowMs, rawPForChildren);
+  const double rootShift = clusterLeft - layoutNow;
+  DriveClusterChildren(state, emitTrace);
   const double pillLocalOffset = pl - rootShift;
   g_probeRootShift.store(rootShift);
   g_probeClusterLeft.store(clusterLeft);
-  const double trayLayoutForTrace = LayoutLeftInRoot(grid, root);
-  const double trayOffsetForTrace = trayLeft - trayLayoutForTrace;
+  const double trayLayoutNow = LayoutLeftInRoot(grid, root);
+  const double trayOffsetNow = trayLeft - trayLayoutNow;
 
-  if (g_layoutTraceEnabled) {
-    const double rawP = std::clamp(
-        static_cast<double>(nowMs - state.rigStartMs) / static_cast<double>(state.rigDurMs), 0.0, 1.0);
+  if (emitTrace && g_layoutTraceEnabled) {
+    const double rawP = state.rigStartPending
+                            ? 0.0
+                            : (state.rigDurMs > 0
+                                   ? std::clamp(static_cast<double>(nowMs - state.rigStartMs) /
+                                                    static_cast<double>(state.rigDurMs),
+                                                0.0, 1.0)
+                                   : 1.0);
     wchar_t row[520];
     swprintf_s(row,
                L"rig: seg=%d pl=%.2f pr=%.2f pw=%.2f wl=%.2f wr=%.2f cl=%.2f cr=%.2f tl=%.2f "
@@ -10053,7 +9944,7 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
                state.rigSegId, pl, pl + pw, pw, widgetLeft, widgetRight, clusterLeft,
                clusterRight, trayLeft, trayRight, trayRight, clusterLeft - widgetRight,
                trayLeft - clusterRight, static_cast<long long>(nowMs), rawP, layoutNow, rootShift,
-               trayLayoutForTrace, trayOffsetForTrace);
+               trayLayoutNow, trayOffsetNow);
     AppendTextTrace(row);
   }
 
@@ -10074,9 +9965,14 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
   state.pillGeometry.Offset({static_cast<float>(pillLocalOffset), state.pillGeometry.Offset().y});
   state.pillShapeVisual.Offset({static_cast<float>(pillLocalOffset),
                                 state.pillShapeVisual.Offset().y, 0.0f});
-  if (g_layoutTraceEnabled) {
-    const double rawPNow = std::clamp(
-        static_cast<double>(nowMs - state.rigStartMs) / static_cast<double>(state.rigDurMs), 0.0, 1.0);
+  if (emitTrace && g_layoutTraceEnabled) {
+    const double rawPNow = state.rigStartPending
+                               ? 0.0
+                               : (state.rigDurMs > 0
+                                      ? std::clamp(static_cast<double>(nowMs - state.rigStartMs) /
+                                                       static_cast<double>(state.rigDurMs),
+                                                   0.0, 1.0)
+                                      : 1.0);
     wchar_t row[288];
     swprintf_s(row,
                L"pillwrite: src=rig seg=%d rigActive=%d rawP=%.3f off=%.2f size=%.2f pl=%.2f "
@@ -10099,16 +9995,136 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
   if (auto gridVisual =
           winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(grid)) {
     gridVisual.StopAnimation(L"Offset");
-    gridVisual.Offset({static_cast<float>(trayOffsetForTrace), gridVisual.Offset().y,
+    gridVisual.Offset({static_cast<float>(trayOffsetNow), gridVisual.Offset().y,
                        gridVisual.Offset().z});
   }
+  // Keep the tray host's input Translation.x synchronized with the live RootGrid shift so pointer
+  // hit-testing and TransformToVisual stay locked to the painted tray throughout every slide.
+  if (auto trayHost = state.slideTrayHost.get()) {
+    const float desiredHostX =
+        static_cast<float>(state.nativeTrayTranslationX - static_cast<float>(rootShift));
+    const float desiredHostY = state.vAlignValid
+                                   ? static_cast<float>(state.vAlignTargetTrayHostY)
+                                   : static_cast<float>(trayHost.Translation().y);
+    ApplyTrayHostTranslation(state, trayHost, desiredHostX, desiredHostY);
+  }
+  return true;
+}
 
-  if (state.rigActive && nowMs - state.rigStartMs >= state.rigDurMs) {
+// Synchronous layout-pass compensation: when the shell re-arranges the cluster (app open/close) or
+// resizes the system tray (mic / IME / location icon), compensate RootGrid + Pill + Widget + Tray
+// inside the exact same layout pass before DWM presents, then queue an immediate ApplyStyle to arm
+// the smooth 250 ms slide. When nothing shifted, writes nothing (preserving R26 idle/hover quiet).
+void ReassertHorizontalCarriersOnLayoutPass(TaskbarState& state, std::wstring const& monitorName,
+                                            PCWSTR source) {
+  if (g_unloading || g_backgroundWorkersTerminal.load() || state.rigSegId <= 0 ||
+      !state.pillGeometry) {
+    return;
+  }
+  auto root = state.traceRoot.get();
+  auto startButton = state.traceStartButton.get();
+  auto grid = state.slideTrayGrid.get();
+  auto rootGridElement = state.traceRootGrid.get();
+  if (!root || !startButton || !grid || !rootGridElement) return;
+
+  const int64_t evalMs =
+      (state.rigActive && !state.rigStartPending && state.rigLastRenderMs > 0)
+          ? state.rigLastRenderMs
+          : NowMs();
+  const RigSample r = EvalRig(state, evalMs);
+  const double clusterLeft = r.left + r.padding + r.widgetWidth + r.widgetGap;
+  const double trayLeft = clusterLeft + r.clusterWidth + r.clusterGap;
+  const double layoutNow = LayoutLeftInRoot(startButton, root);
+  const double trayLayoutNow = LayoutLeftInRoot(grid, root);
+  const double desiredRootShift = clusterLeft - layoutNow;
+  const double desiredTrayOff = trayLeft - trayLayoutNow;
+
+  double curRootShift = desiredRootShift;
+  double curTrayOff = desiredTrayOff;
+  if (auto rootVisual =
+          winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(
+              rootGridElement)) {
+    curRootShift = static_cast<double>(rootVisual.Offset().x);
+  }
+  if (auto gridVisual =
+          winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(grid)) {
+    curTrayOff = static_cast<double>(gridVisual.Offset().x);
+  }
+  const double dRoot = desiredRootShift - curRootShift;
+  const double dTray = desiredTrayOff - curTrayOff;
+  const bool clusterShifted = std::abs(dRoot) > 0.5;
+  const bool trayShifted = std::abs(dTray) > 0.5;
+
+  double liveTrayW = static_cast<double>(grid.ActualWidth());
+  if (auto trayFrame = state.slideTrayFrame.get()) {
+    const double frameW = static_cast<double>(trayFrame.ActualWidth());
+    if (frameW > liveTrayW) liveTrayW = frameW;
+  }
+  const double targetTrayW = state.rigPending ? state.rigPendTrayWidth : state.rigToTrayWidth;
+  const bool trayWidthChanged = liveTrayW > 1.0 && std::abs(liveTrayW - targetTrayW) >= 0.5;
+
+  if (clusterShifted || trayShifted) {
+    WriteHorizontalCarriers(state, r, false, evalMs);
+    if (g_layoutTraceEnabled) {
+      wchar_t row[288];
+      swprintf_s(row,
+                 L"layout-sync: src=%s seg=%d active=%d dRoot=%.2f dTray=%.2f layout=%.2f "
+                 L"trayLayout=%.2f trayW=%.2f targetTrayW=%.2f",
+                 source, state.rigSegId, state.rigActive ? 1 : 0, dRoot, dTray, layoutNow,
+                 trayLayoutNow, liveTrayW, targetTrayW);
+      AppendTextTrace(row);
+    }
+  }
+  if ((clusterShifted && !state.rigActive) || trayWidthChanged) {
+    ScheduleImmediateLayoutApply(monitorName);
+  }
+}
+
+void OnTraySizeChanged(winrt::Windows::Foundation::IInspectable const&,
+                       winrt::Windows::UI::Xaml::SizeChangedEventArgs const& args) {
+  if (g_unloading || g_backgroundWorkersTerminal.load()) return;
+  const auto prev = args.PreviousSize();
+  const auto cur = args.NewSize();
+  if (std::abs(static_cast<double>(cur.Width) - static_cast<double>(prev.Width)) < 0.5) return;
+  if (g_layoutTraceEnabled) {
+    wchar_t row[192];
+    swprintf_s(row, L"tray-size: prevW=%.2f newW=%.2f", static_cast<double>(prev.Width),
+               static_cast<double>(cur.Width));
+    AppendTextTrace(row);
+  }
+  for (auto& entry : g_taskbarStates) {
+    ReassertHorizontalCarriersOnLayoutPass(entry.second, entry.first, L"tray-size");
+  }
+}
+
+// The single writer. One displayed frame: evaluate the clock, derive the three sections by the R22
+// packing rule, write every carrier once, absolutely. The only layout values read are the slots that
+// position the XAML elements (ActualOffset chain); nothing is fed back as time.
+void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
+  if (!state.rigActive || !state.pillGeometry || state.rigDurMs <= 0) {
+    return;
+  }
+  if (state.rigStartPending) {
+    state.rigStartMs = nowMs;
+    state.rigStartPending = false;
+  }
+  state.rigLastRenderMs = nowMs;
+
+  LogLayoutProbe(0);
+  if (g_layoutTraceEnabled) {
+    if (auto queue = winrt::Windows::System::DispatcherQueue::GetForCurrentThread()) {
+      queue.TryEnqueue([] { LogLayoutProbe(2); });
+    }
+  }
+
+  const RigSample r = EvalRig(state, nowMs);
+  if (!WriteHorizontalCarriers(state, r, true, nowMs)) return;
+
+  if (nowMs - state.rigStartMs >= state.rigDurMs) {
     // Segment finished. The frame above already landed on the endpoint; nothing more is written for
     // it. If a newer model arrived while it ran, that model starts its own segment from here.
     state.rigActive = false;
-    state.rigSettleAtMs = nowMs + 400;
-    state.rigSettleChecked = false;
+    state.rigLastRenderMs = 0;
     if (state.rigPending) {
       state.rigPending = false;
       if (std::abs(state.rigPendLeft - state.rigToLeft) >= 1.0 ||
@@ -10167,9 +10183,7 @@ void OnRenderingTick(winrt::Windows::Foundation::IInspectable const&,
   for (auto& entry : g_taskbarStates) {
     ReassertVerticalCarriers(entry.second, L"render");
     DriveRigFrame(entry.second, now);
-    if (entry.second.rigActive || ClusterChildrenSettling(now) ||
-        (!entry.second.rigSettleChecked && entry.second.rigSettleAtMs > 0 &&
-         now >= entry.second.rigSettleAtMs && now - entry.second.rigSettleAtMs < 2000)) {
+    if (entry.second.rigActive) {
       anyActive = true;
     }
   }
@@ -10336,6 +10350,7 @@ void OnRootLayoutUpdated(winrt::Windows::Foundation::IInspectable const&,
   LogLayoutProbe(1);
   for (auto& entry : g_taskbarStates) {
     ReassertVerticalCarriers(entry.second, L"layout");
+    ReassertHorizontalCarriersOnLayoutPass(entry.second, entry.first, L"layout");
   }
 }
 
@@ -11586,6 +11601,7 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
   // what makes the notification area look vertically off. The older shell centered
   // it - the main branch of this fork relies on that - so restore centering.
   EnsureTrayFrameCentered(trayFrame);
+  EnsureTraySizeHandlers(trayFrame, systemTrayFrameGrid);
   if (trayFrame.GetValue(FrameworkElement::HorizontalAlignmentProperty()).as<winrt::Windows::Foundation::IReference<HorizontalAlignment>>().Value() == HorizontalAlignment::Center) {
     trayFrame.SetValue(FrameworkElement::HorizontalAlignmentProperty(), winrt::box_value(HorizontalAlignment::Right));
   }
@@ -12244,11 +12260,16 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
     }
     AppendTextTrace(vrow);
   };
+  const double trayLeftEnd = clusterLeftEnd + nextClusterWidth + nextClusterGap;
+  const double trayLayoutAtGate = LayoutLeftInRoot(systemTrayFrameGrid, xamlRootContent);
   const bool visualsHold =
       state.rigSegId > 0 &&
       (!rootGridVisualNow || !std::isfinite(layoutAtGate) ||
        std::abs(rootGridVisualNow.Offset().x -
                 static_cast<float>(clusterLeftEnd - layoutAtGate)) <= 0.5f) &&
+      (!std::isfinite(trayLayoutAtGate) ||
+       std::abs(systemTrayFrameGridVisual.Offset().x -
+                static_cast<float>(trayLeftEnd - trayLayoutAtGate)) <= 0.5f) &&
       std::abs(taskbarFrameRepeaterVisual.Offset().x) <= 0.5f;
   AppendApplyTrace(L"gate", modelUnchanged ? 1.0 : 0.0, visualsHold ? 1 : 0,
                    g_lastAppliedOffsets[0], g_lastAppliedOffsets[2], offsetTaskbar,
@@ -12458,6 +12479,7 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
       // ---- the single clock: arm / merge / dead zone ------------------------------------------
       // Element refs first, so the very first frame the clock runs has everything it writes.
       state.slideRepeater = taskbarFrameRepeater;
+      state.slideTrayFrame = trayFrame ? winrt::make_weak(trayFrame) : winrt::weak_ref<FrameworkElement>{};
       state.slideTrayGrid = systemTrayFrameGrid;
       state.slideTrayHost = trayHost ? winrt::make_weak(trayHost) : winrt::weak_ref<FrameworkElement>{};
       state.clusterWidgetButton =
@@ -12497,9 +12519,6 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
         // Dead zone: a model that moved less than 1 dip in pill left AND width is not a new
         // segment and writes nothing. A visual the shell reset (visualsHold false) is rewritten
         // once without moving.
-        // Card 74 A': a shell reset is the only situation where the absolute anchor is rebuilt
-        // from the live layout; ordinary segments and pending handovers keep it.
-        if (!visualsHold) state.rigAnchorValid = false;
         rigArmed = true;
         RigSample from;
         if (rigEverArmed) {
@@ -12513,6 +12532,7 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
         ++state.rigSegId;
         state.rigStartMs = segmentStart;
         state.rigStartPending = true;
+        state.rigLastRenderMs = 0;
         state.rigDurMs = kDockSlideMs;
         state.rigFromLeft = from.left;
         state.rigFromWidth = from.width;
@@ -12534,8 +12554,10 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
         if (rootGridTaskBarVisual) rootGridTaskBarVisual.StopAnimation(L"Offset");
         if (widgetVisual) widgetVisual.StopAnimation(L"Offset");
         systemTrayFrameGridVisual.StopAnimation(L"Offset");
+        // Write frame 0 at rawP = 0 without consuming rigStartPending, so the first Rendering tick
+        // stamps rigStartMs on the RenderingTime clock (keeping `now` strictly monotonic).
+        WriteHorizontalCarriers(state, from, false, segmentStart);
         EnsureRenderTicker();
-        DriveRigFrame(state, segmentStart);
       } else {
         ++state.rigSkipApplies;
       }
@@ -12677,7 +12699,12 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
       if (trayHost) {
         const float desiredHostY = vTargetsValid ? static_cast<float>(vDesiredTrayHostY)
                                                  : -state.trayPaintedInset;
-        ApplyTrayHostTranslation(state, trayHost, newHostT, desiredHostY);
+        const float desiredHostX =
+            (state.rigSegId > 0 && state.pillGeometry && rootGridTaskBarVisual)
+                ? static_cast<float>(state.nativeTrayTranslationX -
+                                     rootGridTaskBarVisual.Offset().x)
+                : newHostT;
+        ApplyTrayHostTranslation(state, trayHost, desiredHostX, desiredHostY);
       }
     } else {
       systemTrayFrameGridVisual.Offset({0.0f, 0.0f, 0.0f});
@@ -14356,6 +14383,7 @@ void CleanupXamlBindingsOnUiThread() {
   StopDetachUiTimer(g_transitionDumpTimer, g_transitionDumpTickToken, L"transitionDump");
   StopRenderTicker();
   DetachLayoutProbe();
+  UnbindTraySizeHandlers();
   UnbindTrayFrameCentered();
   try {
     CleanupDebounce();
