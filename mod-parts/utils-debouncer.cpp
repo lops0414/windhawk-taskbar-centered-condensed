@@ -1,4 +1,5 @@
 void AppendTextTrace(PCWSTR text);
+bool OnUiThread();
 std::atomic<bool> g_scheduled_low_priority_update = false;
 int debounceDelayMs = 300;
 winrt::event_token debounceToken{};
@@ -39,7 +40,9 @@ void CleanupDebounce() {
     debounceTimer = nullptr;
   };
   try {
-    if (auto debounceHwnd = FindCurrentProcessTaskbarWnd()) {
+    if (OnUiThread()) {
+      clearOnUiThread();
+    } else if (auto debounceHwnd = FindCurrentProcessTaskbarWnd()) {
       RunFromWindowThread(debounceHwnd, [](void*) {
         g_scheduled_low_priority_update = false;
         if (debounceTimer) {
@@ -63,6 +66,9 @@ void CleanupDebounce() {
   }
 }
 void ApplySettingsDebounced(int delayMs) {
+  if (g_unloading) {
+    return;
+  }
   HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
   if (!hTaskbarWnd) {
     Wh_Log(L"ApplySettingsDebounced aborted: could not find hTaskbarWnd");

@@ -26,6 +26,7 @@ DispatcherTimer debounceTimer{nullptr};
 #include <limits>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <dwmapi.h>
 #include <roapi.h>
@@ -67,7 +68,27 @@ Target g_target;
 
 std::atomic<bool> g_taskbarViewDllLoadedStartButtonPosition;
 std::atomic<bool> g_taskbarViewRetryStop{false};
+std::atomic<HANDLE> g_taskbarViewRetryStopEvent{nullptr};
+std::atomic<bool> g_anyStartBtnCallbackScheduled{false};
 std::thread g_taskbarViewRetryThread;
+
+void SignalTaskbarViewRetryStop() {
+    g_taskbarViewRetryStop = true;
+    if (HANDLE ev = g_taskbarViewRetryStopEvent.load(std::memory_order_acquire)) {
+        SetEvent(ev);
+    }
+}
+
+void JoinTaskbarViewRetryThread() {
+    SignalTaskbarViewRetryStop();
+    if (g_taskbarViewRetryThread.joinable()) {
+        g_taskbarViewRetryThread.join();
+    }
+    if (HANDLE ev = g_taskbarViewRetryStopEvent.exchange(
+            nullptr, std::memory_order_acq_rel)) {
+        CloseHandle(ev);
+    }
+}
 thread_local bool g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride;
 thread_local bool g_inShowStartButtonContextMenu;
 
@@ -453,6 +474,7 @@ void ApplyWidgetMargin(FrameworkElement element) {
 // current layout pass (changing margins during arrange would re-enter layout).
 void ScheduleOnTaskbarThread(FrameworkElement element,
                              void (*func)(FrameworkElement)) {
+    g_anyStartBtnCallbackScheduled = true;
     element.Dispatcher().TryRunAsync(
         winrt::Windows::UI::Core::CoreDispatcherPriority::High,
         [element, func]() { func(element); });
@@ -706,6 +728,9 @@ bool RunFromWindowThread(HWND hWnd,
 }
 
 void ApplySettingsFromTaskbarThread() {
+    if (g_unloading) {
+        return;
+    }
     Wh_Log(L"Applying settings");
 
     EnumThreadWindows(
@@ -735,15 +760,15 @@ if (!xamlRootContent) {
 g_already_requested_debounce_initializing=false;
 return TRUE;
 }
-if (!debounceTimer) {
-     xamlRootContent.Dispatcher().TryRunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High, [xamlRootContent]() {
-     InitializeDebounce();
-  });
-  return TRUE;
-}
 if (xamlRootContent && xamlRootContent.Dispatcher()) {
 std::wstring monitorName = GetMonitorName(hWnd);
   xamlRootContent.Dispatcher().TryRunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High, [xamlRootContent,monitorName]() {
+    if (g_unloading) {
+      return;
+    }
+    if (!debounceTimer) {
+      InitializeDebounce();
+    }
     if (!ApplyStyle(xamlRootContent,monitorName)) {
       Wh_Log(L"ApplyStyles failed");
     }
@@ -1066,30 +1091,11 @@ using AugmentedEntryPointButton_UpdateButtonPadding_t =
 AugmentedEntryPointButton_UpdateButtonPadding_t
     AugmentedEntryPointButton_UpdateButtonPadding_Original;
 void WINAPI AugmentedEntryPointButton_UpdateButtonPadding_Hook_StartButtonPosition(void* pThis) {
+    // Upstream taskbar-start-button-position adds margin.Left = 44 to make room
+    // for a Start button pinned at taskbar x=0. Our dock never pins Start outside
+    // the pill, and writing margin.Left = 44 leaves the weather widget offset
+    // from the left edge after unload.
     AugmentedEntryPointButton_UpdateButtonPadding_Original(pThis);
-
-    if (g_unloading) {
-        return;
-    }
-
-    FrameworkElement button = nullptr;
-    ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
-                                           winrt::put_abi(button));
-    if (!button) {
-        return;
-    }
-
-    button.Dispatcher().TryRunAsync(
-        winrt::Windows::UI::Core::CoreDispatcherPriority::High, [button]() {
-            auto offset = button.ActualOffset();
-            if (offset.x != 0 || offset.y != 0) {
-                return;
-            }
-
-            auto margin = button.Margin();
-            margin.Left = 44;
-            button.Margin(margin);
-        });
 }
 
 // The alignment above is read while the context menu coroutine resumes (after
@@ -1239,7 +1245,44 @@ void WINAPI TrayUI__OnDPIChanged_WithoutArgs_Hook(void* pThis) {
                TrayUI__OnDPIChanged_WithoutArgs_Original(pThis);
                g_invalidateDimensions = true;
             }
+void AppendTaskbarDllHooksStartButtonPosition(
+    std::vector<WindhawkUtils::SYMBOL_HOOK>& hooks) {
+    WindhawkUtils::SYMBOL_HOOK taskbarDllCoreHooks[] = {
+        {
+            {LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"},
+            &CTaskBand_ITaskListWndSite_vftable,
+        },
+        {
+            {LR"(const CSecondaryTaskBand::`vftable'{for `ITaskListWndSite'})"},
+            &CSecondaryTaskBand_ITaskListWndSite_vftable,
+        },
+        {
+            {LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CTaskBand::GetTaskbarHost(void)const )"},
+            &CTaskBand_GetTaskbarHost_Original,
+        },
+        {
+            {LR"(public: int __cdecl TaskbarHost::FrameHeight(void)const )"},
+            &TaskbarHost_FrameHeight_Original,
+        },
+        {
+            {LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CSecondaryTaskBand::GetTaskbarHost(void)const )"},
+            &CSecondaryTaskBand_GetTaskbarHost_Original,
+        },
+        {
+            {LR"(public: void __cdecl std::_Ref_count_base::_Decref(void))"},
+            &std__Ref_count_base__Decref_Original,
+        },
+    };
+    for (auto& hook : taskbarDllCoreHooks) {
+        hooks.push_back(std::move(hook));
+    }
+}
+
 bool HookTaskbarDllSymbolsStartButtonPosition() {
+    if (g_unifiedTaskbarDllHooked.load()) {
+        return true;
+    }
+
     HMODULE module =
         LoadLibraryEx(L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module) {
@@ -1247,131 +1290,13 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         return false;
     }
 
-    WindhawkUtils::SYMBOL_HOOK taskbarDllHooks[] = {{{LR"(public: virtual void __cdecl CTaskBand::RemoveIcon(struct ITaskItem *))"}, &CTaskBand_RemoveIcon_WithArgs_Original, CTaskBand_RemoveIcon_WithArgs_Hook},
+    std::vector<WindhawkUtils::SYMBOL_HOOK> taskbarDllCoreHooks;
+    AppendTaskbarDllHooksStartButtonPosition(taskbarDllCoreHooks);
 
-    {{LR"(protected: void __cdecl CTaskBand::_UpdateItemIcon(struct ITaskGroup *,struct ITaskItem *))"}, &CTaskBand__UpdateItemIcon_WithArgs_Original, CTaskBand__UpdateItemIcon_WithArgs_Hook},
-
-    {
-        {LR"(protected: static __int64 __cdecl CImpWndProc::s_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CImpWndProc__WndProc_Original,
-        CImpWndProc__WndProc_Hook,
-    },
-    {
-        {LR"(protected: static __int64 __cdecl CTraySearchControl::s_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CTraySearchControl__WndProc_Original,
-        CTraySearchControl__WndProc_Hook,
-    },
-    {
-        {LR"(private: virtual __int64 __cdecl CSecondaryTaskBand::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CSecondaryTaskBand__WndProc_Original,
-        CSecondaryTaskBand__WndProc_Hook,
-    },
-    {
-        {LR"(protected: virtual __int64 __cdecl CTaskBand::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CTaskBand__WndProc_Original,
-        CTaskBand__WndProc_Hook,
-    },
-
-    {
-        {LR"(protected: virtual __int64 __cdecl CTaskListWnd::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CTaskListWnd__WndProc_Original,
-        CTaskListWnd__WndProc_Hook,
-    },
-
-    /////////////////////////////////////
-    {
-        {LR"(protected: long __cdecl CTaskBand::_InsertItem(struct HWND__ *,struct ITaskItem * *,struct HWND__ *,struct HWND__ *))"},
-        &CTaskBand__InsertItem_Original,
-        CTaskBand__InsertItem_Hook,
-    },
-
-    {
-        {LR"(protected: void __cdecl CTaskBand::_UpdateAllIcons(void))"},
-        &CTaskBand__UpdateAllIcons_Original,
-        CTaskBand__UpdateAllIcons_Hook,
-    },
-
-    {
-        {LR"(public: virtual void __cdecl CTaskBand::TaskOrderChanged(struct ITaskGroup *,int))"},
-        &CTaskBand__TaskOrderChanged_Original,
-        CTaskBand__TaskOrderChanged_Hook,
-    },
-
-    {
-        {LR"(protected: void __cdecl CTaskBand::_ProcessWindowDestroyed(struct HWND__ *))"},
-        &CTaskBand__ProcessWindowDestroyed_Original,
-        CTaskBand__ProcessWindowDestroyed_Hook,
-    },
-
-    {
-        {LR"(public: void __cdecl TrayUI::_Hide(void))"},
-        &TrayUI__Hide_Original,
-        TrayUI__Hide_Hook,
-    },
-    {
-        {LR"(private: void __cdecl CSecondaryTray::_AutoHide(bool))"},
-        &CSecondaryTray__AutoHide_Original,
-        CSecondaryTray__AutoHide_Hook,
-    },
-
-    {
-        {LR"(public: virtual __int64 __cdecl TrayUI::WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64,bool *))"},
-        &TrayUI_WndProc_Original,
-        TrayUI_WndProc_Hook,
-    },
-    {
-        {LR"(private: virtual __int64 __cdecl CSecondaryTray::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CSecondaryTray_v_WndProc_Original,
-        CSecondaryTray_v_WndProc_Hook,
-    },
-    {
-        {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::WindowsUdk::UI::Shell::implementation::TaskbarSettings,struct winrt::WindowsUdk::UI::Shell::ITaskbarSettings>::get_Alignment(int *))"},
-        &ITaskbarSettings_get_Alignment_Original,
-        ITaskbarSettings_get_Alignment_Hook,
-    },
-    {
-        {LR"(protected: long __cdecl CTaskListWnd::_ComputeJumpViewPosition(struct ITaskBtnGroup *,int,struct Windows::Foundation::Point &,enum Windows::UI::Xaml::HorizontalAlignment &,enum Windows::UI::Xaml::VerticalAlignment &)const )"},
-        &CTaskListWnd_ComputeJumpViewPosition_Original,
-        CTaskListWnd_ComputeJumpViewPosition_Hook,
-    },
-    {{LR"(public: void __cdecl TrayUI::_OnDPIChanged(void))"}, &TrayUI__OnDPIChanged_WithoutArgs_Original, TrayUI__OnDPIChanged_WithoutArgs_Hook},
-    };
-
-    WindhawkUtils::SYMBOL_HOOK taskbarDllCoreHooks[] = {
-    {
-                {LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"},
-                &CTaskBand_ITaskListWndSite_vftable,
-            },
-    {
-                {LR"(const CSecondaryTaskBand::`vftable'{for `ITaskListWndSite'})"},
-                &CSecondaryTaskBand_ITaskListWndSite_vftable,
-            },
-    {
-                {LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CTaskBand::GetTaskbarHost(void)const )"},
-                &CTaskBand_GetTaskbarHost_Original,
-            },
-    {
-                {LR"(public: int __cdecl TaskbarHost::FrameHeight(void)const )"},
-                &TaskbarHost_FrameHeight_Original,
-            },
-    {
-                {LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CSecondaryTaskBand::GetTaskbarHost(void)const )"},
-                &CSecondaryTaskBand_GetTaskbarHost_Original,
-            },
-    {
-                {LR"(public: void __cdecl std::_Ref_count_base::_Decref(void))"},
-                &std__Ref_count_base__Decref_Original,
-            },
-    };
-
-    if (!HookSymbols(module, taskbarDllCoreHooks,
-                     ARRAYSIZE(taskbarDllCoreHooks))) {
+    if (!HookSymbols(module, taskbarDllCoreHooks.data(),
+                     taskbarDllCoreHooks.size())) {
         Wh_Log(L"taskbar.dll core hooks failed");
         return false;
-    }
-
-    if (!HookSymbols(module, taskbarDllHooks, ARRAYSIZE(taskbarDllHooks))) {
-        Wh_Log(L"taskbar.dll extra hooks failed, continuing without them");
     }
 
     return true;
@@ -1412,58 +1337,87 @@ static void WINAPI TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook
   ApplySettingsDebounced(300);
   return;
 }
-bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {
-    // Taskbar.View.dll
-    WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {{{LR"(public: static void __cdecl TaskbarTelemetry::StartItemEntranceAnimation<bool const &>(bool const &))"}, &orig_StartItemEntranceAnimation, Hook_StartItemEntranceAnimation_call, true},
-
-    {{LR"(public: static void __cdecl TaskbarTelemetry::StartItemPlateEntranceAnimation<bool const &>(bool const &))"}, &orig_StartItemPlateEntranceAnimation, Hook_StartItemPlateEntranceAnimation_call, true},
-
-    {{LR"(public: static void __cdecl TaskbarTelemetry::StartHideAnimationCompleted(void))"}, &TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original, TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook, true},
-
-    {{LR"(public: static void __cdecl TaskbarTelemetry::StartEntranceAnimationCompleted(void))"}, &TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original, TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Hook},
-    {
-                {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::AugmentedEntryPointButton::UpdateButtonPadding(void))"},
-                &AugmentedEntryPointButton_UpdateButtonPadding_Original,
-                AugmentedEntryPointButton_UpdateButtonPadding_Hook_StartButtonPosition,
-            },
+void AppendTaskbarViewDllHooksStartButtonPosition(
+    std::vector<WindhawkUtils::SYMBOL_HOOK>& hooks) {
+    WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {
+        {{LR"(public: static void __cdecl TaskbarTelemetry::StartItemEntranceAnimation<bool const &>(bool const &))"},
+         &orig_StartItemEntranceAnimation, Hook_StartItemEntranceAnimation_call,
+         true},
+        {{LR"(public: static void __cdecl TaskbarTelemetry::StartItemPlateEntranceAnimation<bool const &>(bool const &))"},
+         &orig_StartItemPlateEntranceAnimation,
+         Hook_StartItemPlateEntranceAnimation_call, true},
+        {{LR"(public: static void __cdecl TaskbarTelemetry::StartHideAnimationCompleted(void))"},
+         &TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original,
+         TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook, true},
+        {{LR"(public: static void __cdecl TaskbarTelemetry::StartEntranceAnimationCompleted(void))"},
+         &TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original,
+         TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Hook,
+         true},
+        {
+            {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::AugmentedEntryPointButton::UpdateButtonPadding(void))"},
+            &AugmentedEntryPointButton_UpdateButtonPadding_Original,
+            AugmentedEntryPointButton_UpdateButtonPadding_Hook_StartButtonPosition,
+            true,
+        },
     };
 
     WindhawkUtils::SYMBOL_HOOK symbolHooksCore[] = {
-    {
-                {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayout,struct winrt::Microsoft::UI::Xaml::Controls::IVirtualizingLayoutOverrides>::ArrangeOverride(void *,struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
-                &TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Original,
-                TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook,
-            },
-    {
-                {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::ExperienceToggleButton::UpdateButtonPadding(void))"},
-                &ExperienceToggleButton_UpdateButtonPadding_Original_StartButtonPosition,
-                ExperienceToggleButton_UpdateButtonPadding_Hook_StartButtonPosition,
-            },
-    {
-                {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarFrame,struct winrt::Taskbar::ITaskbarFrame>::get_Alignment(int *))"},
-                &TaskbarFrame_get_Alignment_Original,
-                TaskbarFrame_get_Alignment_Hook,
-            },
-    {
-                {LR"(static  winrt::Taskbar::implementation::ContextMenus::ShowStartButtonContextMenuAsync$_ResumeCoro$1())"},
-                &ShowStartButtonContextMenuResumeCoro_Original,
-                ShowStartButtonContextMenuResumeCoro_Hook,
-            },
-    {
-                {LR"(public: class std::vector<struct winrt::Windows::Foundation::Rect,class std::allocator<struct winrt::Windows::Foundation::Rect> > const & __cdecl winrt::Taskbar::implementation::TaskbarFrame::ChildItemBounds(void)const )"},
-                &TaskbarFrame_ChildItemBounds_Original,
-                TaskbarFrame_ChildItemBounds_Hook,
-                true,
-            },
+        {
+            {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayout,struct winrt::Microsoft::UI::Xaml::Controls::IVirtualizingLayoutOverrides>::ArrangeOverride(void *,struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
+            &TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Original,
+            TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook,
+        },
+        {
+            {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarFrame,struct winrt::Taskbar::ITaskbarFrame>::get_Alignment(int *))"},
+            &TaskbarFrame_get_Alignment_Original,
+            TaskbarFrame_get_Alignment_Hook,
+        },
+        {
+            {LR"(static  winrt::Taskbar::implementation::ContextMenus::ShowStartButtonContextMenuAsync$_ResumeCoro$1())"},
+            &ShowStartButtonContextMenuResumeCoro_Original,
+            ShowStartButtonContextMenuResumeCoro_Hook,
+        },
+        {
+            {LR"(public: class std::vector<struct winrt::Windows::Foundation::Rect,class std::allocator<struct winrt::Windows::Foundation::Rect> > const & __cdecl winrt::Taskbar::implementation::TaskbarFrame::ChildItemBounds(void)const )"},
+            &TaskbarFrame_ChildItemBounds_Original,
+            TaskbarFrame_ChildItemBounds_Hook,
+            true,
+        },
     };
 
-    if (!HookSymbols(module, symbolHooksCore, ARRAYSIZE(symbolHooksCore))) {
+    for (auto& hook : symbolHooksCore) {
+        hooks.push_back(std::move(hook));
+    }
+    for (auto& hook : symbolHooks) {
+        hooks.push_back(std::move(hook));
+    }
+}
+
+void PostHookTaskbarViewDllSymbolsStartButtonPosition() {
+    if (g_experienceToggleButton_UpdateButtonPadding_Addr) {
+        WindhawkUtils::SetFunctionHook(
+            (ExperienceToggleButton_UpdateButtonPadding_t)
+                g_experienceToggleButton_UpdateButtonPadding_Addr,
+            ExperienceToggleButton_UpdateButtonPadding_Hook_StartButtonPosition,
+            &ExperienceToggleButton_UpdateButtonPadding_Original_StartButtonPosition);
+    }
+}
+
+bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {
+    // Taskbar.View.dll standalone fallback (normally hooked in a single
+    // unified batch by HookTaskbarViewDllSymbols).
+    std::vector<WindhawkUtils::SYMBOL_HOOK> hooks;
+    hooks.reserve(10);
+    AppendTaskbarViewDllHooksStartButtonPosition(hooks);
+    hooks.push_back({
+        {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::ExperienceToggleButton::UpdateButtonPadding(void))"},
+        &ExperienceToggleButton_UpdateButtonPadding_Original_StartButtonPosition,
+        ExperienceToggleButton_UpdateButtonPadding_Hook_StartButtonPosition,
+    });
+
+    if (!HookSymbols(module, hooks.data(), hooks.size())) {
         Wh_Log(L"Taskbar.View core hooks failed");
         return false;
-    }
-
-    if (!HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks))) {
-        Wh_Log(L"Taskbar.View extra hooks failed, continuing without them");
     }
 
     return true;
@@ -2358,21 +2312,25 @@ BOOL Wh_ModInitStartButtonPosition() {
         Wh_Log(L"HookTwinuiPcshellSymbols failed");
     }
 
-    if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
-        g_taskbarViewDllLoadedStartButtonPosition = true;
-        if (!HookTaskbarViewDllSymbolsStartButtonPosition(taskbarViewModule)) {
-            return FALSE;
-        }
-    } else {
-        Wh_Log(L"Taskbar view module not loaded yet");
+    if (!g_taskbarViewDllLoadedStartButtonPosition) {
+        if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
+            g_taskbarViewDllLoadedStartButtonPosition = true;
+            if (!HookTaskbarViewDllSymbolsStartButtonPosition(
+                    taskbarViewModule)) {
+                return FALSE;
+            }
+        } else {
+            Wh_Log(L"Taskbar view module not loaded yet");
 
-        HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
-        auto pKernelBaseLoadLibraryExW =
-            (decltype(&LoadLibraryExW))GetProcAddress(kernelBaseModule,
-                                                      "LoadLibraryExW");
-        WindhawkUtils::SetFunctionHook(pKernelBaseLoadLibraryExW,
-                                       LoadLibraryExW_Hook_StartButtonPosition,
-                                       &LoadLibraryExW_Original);
+            HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
+            auto pKernelBaseLoadLibraryExW =
+                (decltype(&LoadLibraryExW))GetProcAddress(kernelBaseModule,
+                                                          "LoadLibraryExW");
+            WindhawkUtils::SetFunctionHook(
+                pKernelBaseLoadLibraryExW,
+                LoadLibraryExW_Hook_StartButtonPosition,
+                &LoadLibraryExW_Original);
+        }
     }
 
     HMODULE dwmapiModule =
@@ -2408,25 +2366,42 @@ void Wh_ModAfterInitStartButtonPosition() {
                 // Explorer was just started: Taskbar.View.dll loads after this point.
                 // The LoadLibraryExW hook is not reliable here - another mod hooks the
                 // same function - so poll for the module as well.
+                JoinTaskbarViewRetryThread();
                 g_taskbarViewRetryStop = false;
-                if (g_taskbarViewRetryThread.joinable()) {
-                    g_taskbarViewRetryThread.join();
-                }
-                g_taskbarViewRetryThread = std::thread([] {
-                    for (int attempt = 0; attempt < 30; ++attempt) {
+                HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                g_taskbarViewRetryStopEvent.store(stopEvent,
+                                                  std::memory_order_release);
+                g_taskbarViewRetryThread = std::thread([stopEvent] {
+                    for (int attempt = 0; attempt < 60; ++attempt) {
                         if (g_taskbarViewDllLoadedStartButtonPosition.load() ||
                             g_unloading.load() || g_taskbarViewRetryStop.load()) {
                             return;
                         }
-                        for (int slice = 0; slice < 25; ++slice) {
-                            if (g_taskbarViewRetryStop.load() || g_unloading.load()) return;
-                            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        if (stopEvent) {
+                            WaitForSingleObject(stopEvent, 250);
+                        } else {
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(50));
                         }
                         if (g_taskbarViewRetryStop.load() || g_unloading.load()) return;
                         HMODULE module = GetTaskbarViewModuleHandle();
                         if (!module) continue;
                         if (g_taskbarViewRetryStop.load() || g_unloading.load() ||
                             g_taskbarViewDllLoadedStartButtonPosition.load()) {
+                            return;
+                        }
+                        if (!g_taskbarViewDllLoadedTBIconSize.exchange(true)) {
+                            Wh_Log(L"Got Taskbar.View.dll (retry unified)");
+                            bool hookSystemTraySymbolsInline =
+                                !g_systemTrayModuleHooked &&
+                                GetSystemTrayModuleHandle() == module &&
+                                !g_systemTrayModuleHooked.exchange(true);
+                            if (HookTaskbarViewDllSymbols(
+                                    module, hookSystemTraySymbolsInline) &&
+                                !g_taskbarViewRetryStop.load() &&
+                                !g_unloading.load()) {
+                                Wh_ApplyHookOperations();
+                            }
                             return;
                         }
                         if (g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) return;
@@ -2461,15 +2436,14 @@ void Wh_ModBeforeUninitStartButtonPosition() {
     
 
     g_unloading = true;
-    g_taskbarViewRetryStop = true;
-    if (g_taskbarViewRetryThread.joinable()) {
-        g_taskbarViewRetryThread.join();
-    }
+    JoinTaskbarViewRetryThread();
 
     if (g_target == Target::Explorer) {
-        HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
-        if (hTaskbarWnd) {
-            ApplySettingsStartButtonPosition(hTaskbarWnd);
+        if (g_anyStartBtnCallbackScheduled.load()) {
+            HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+            if (hTaskbarWnd) {
+                ApplySettingsStartButtonPosition(hTaskbarWnd);
+            }
         }
     } else if (g_target == Target::StartMenuExperienceHost) {
         HWND hCoreWnd = StartMenuUI::GetCoreWnd();
@@ -2482,10 +2456,7 @@ void Wh_ModBeforeUninitStartButtonPosition() {
 }
 
 void Wh_ModUninitStartButtonPosition() {
-    g_taskbarViewRetryStop = true;
-    if (g_taskbarViewRetryThread.joinable()) {
-        g_taskbarViewRetryThread.join();
-    }
+    JoinTaskbarViewRetryThread();
     if (g_target == Target::Explorer) {
         RestoreMenuPositions();
     }

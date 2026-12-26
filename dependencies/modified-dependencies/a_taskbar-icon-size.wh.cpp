@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 using namespace winrt::Windows::UI::Xaml;
 
@@ -46,6 +47,62 @@ std::atomic<bool> g_taskbarViewDllLoadedTBIconSize;
 std::atomic<bool> g_searchUxUiDllLoaded;
 std::atomic<bool> g_applyingSettings;
 std::atomic<bool> g_pendingMeasureOverride;
+std::atomic<HANDLE> g_measureOverrideDoneEvent{nullptr};
+std::atomic<bool> g_unifiedTaskbarDllHooked{false};
+void* g_experienceToggleButton_UpdateButtonPadding_Addr = nullptr;
+std::atomic<int64_t> g_lastHandleSettingOrigMs{0};
+std::atomic<int64_t> g_lastStuckTrayChangeMs{0};
+std::atomic<HWND> g_cachedPrimaryTaskbarWnd{nullptr};
+std::atomic<void*> g_trayUIInstance{nullptr};
+std::atomic<void*> g_trayUISettingChangeHwnd{nullptr};
+void AppendTextTrace(PCWSTR text);
+using RunFromWindowThreadProc_t = void(WINAPI*)(void* parameter);
+bool RunFromWindowThread(HWND hWnd,
+                         RunFromWindowThreadProc_t proc,
+                         void* procParam);
+
+extern std::atomic<bool> g_taskbarViewDllLoadedStartButtonPosition;
+void AppendTaskbarDllHooksStartButtonPosition(
+    std::vector<WindhawkUtils::SYMBOL_HOOK>& hooks);
+void AppendTaskbarViewDllHooksStartButtonPosition(
+    std::vector<WindhawkUtils::SYMBOL_HOOK>& hooks);
+void PostHookTaskbarViewDllSymbolsStartButtonPosition();
+
+HANDLE EnsureMeasureOverrideDoneEvent() {
+    HANDLE ev = g_measureOverrideDoneEvent.load(std::memory_order_acquire);
+    if (!ev) {
+        HANDLE created = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (created) {
+            HANDLE expected = nullptr;
+            if (!g_measureOverrideDoneEvent.compare_exchange_strong(
+                    expected, created, std::memory_order_acq_rel)) {
+                CloseHandle(created);
+                ev = expected;
+            } else {
+                ev = created;
+            }
+        }
+    }
+    return ev;
+}
+
+void WaitForPendingMeasureOverride(DWORD timeoutMs) {
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    HANDLE ev = g_measureOverrideDoneEvent.load(std::memory_order_acquire);
+    while (g_pendingMeasureOverride.load(std::memory_order_acquire)) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            break;
+        }
+        const DWORD remaining = static_cast<DWORD>(deadline - now);
+        if (ev) {
+            WaitForSingleObject(ev, remaining < 50 ? remaining : 50);
+        } else {
+            Sleep(1);
+        }
+    }
+}
+
 std::atomic<bool> g_unloading;
 std::atomic<int> g_hookCallCounter;
 
@@ -396,6 +453,29 @@ FrameworkElement FindChildByClassName(FrameworkElement element,
 }
 
 bool IsVerticalTaskbar() {
+    HWND hWnd = g_cachedPrimaryTaskbarWnd.load(std::memory_order_relaxed);
+    if (!hWnd || !IsWindow(hWnd)) {
+        HWND candidate = nullptr;
+        const DWORD selfPid = GetCurrentProcessId();
+        while ((candidate = FindWindowExW(nullptr, candidate, L"Shell_TrayWnd",
+                                          nullptr)) != nullptr) {
+            DWORD pid = 0;
+            if (GetWindowThreadProcessId(candidate, &pid) && pid == selfPid) {
+                hWnd = candidate;
+                g_cachedPrimaryTaskbarWnd.store(hWnd,
+                                                std::memory_order_relaxed);
+                break;
+            }
+        }
+    }
+    if (hWnd) {
+        RECT rc{};
+        if (GetWindowRect(hWnd, &rc) && (rc.right - rc.left) > 0 &&
+            (rc.bottom - rc.top) > 0) {
+            return (rc.bottom - rc.top) > (rc.right - rc.left);
+        }
+    }
+
     APPBARDATA appBarData = {
         .cbSize = sizeof(APPBARDATA),
     };
@@ -661,10 +741,19 @@ void WINAPI TrayUI__HandleSettingChange_Hook(void* pThis,
                                              void* param4) {
     
 
+    const ULONGLONG t0 = GetTickCount64();
     TrayUI__HandleSettingChange_Original(pThis, param1, param2, param3, param4);
+    const ULONGLONG t1 = GetTickCount64();
+    g_lastHandleSettingOrigMs = static_cast<int64_t>(t1 - t0);
 
     if (g_applyingSettings) {
+        if (pThis) {
+            g_trayUIInstance.store(pThis, std::memory_order_release);
+            g_trayUISettingChangeHwnd.store(param1, std::memory_order_release);
+        }
+        const ULONGLONG t2 = GetTickCount64();
         TrayUI__StuckTrayChange_Original(pThis);
+        g_lastStuckTrayChangeMs = static_cast<int64_t>(GetTickCount64() - t2);
     }
 }
 
@@ -1610,6 +1699,9 @@ int WINAPI TaskbarFrame_MeasureOverride_Hook(
     int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
 
     g_pendingMeasureOverride = false;
+    if (HANDLE ev = g_measureOverrideDoneEvent.load(std::memory_order_acquire)) {
+        SetEvent(ev);
+    }
 
     g_hookCallCounter--;
 
@@ -2768,6 +2860,7 @@ void ApplySettingsTBIconSize(int taskbarHeight) {
         g_taskbarHeight = taskbarHeight;
         return;
     }
+    g_cachedPrimaryTaskbarWnd.store(hTaskbarWnd, std::memory_order_relaxed);
 
     Wh_Log(L"Applying settings for taskbar %08X",
            (DWORD)(DWORD_PTR)hTaskbarWnd);
@@ -2798,9 +2891,23 @@ void ApplySettingsTBIconSize(int taskbarHeight) {
             MulDiv(taskbarRect.bottom - taskbarRect.top, 96, dpiY);
     }
 
+    const ULONGLONG tTbTotal0 = GetTickCount64();
+    const int preHeight = g_taskbarHeight;
+    int64_t preWmMs = 0;
+    int64_t sendWmMs = 0;
+    int64_t waitMeasureMs = 0;
+    int64_t send0452Ms = 0;
+    g_lastHandleSettingOrigMs = 0;
+    g_lastStuckTrayChangeMs = 0;
+
+    const bool isVertical = IsVerticalTaskbar();
     g_applyingSettings = true;
 
-    if (!IsVerticalTaskbar() && taskbarHeight == g_taskbarHeight) {
+    if (!isVertical && taskbarHeight == g_taskbarHeight) {
+        const ULONGLONG tPre0 = GetTickCount64();
+        if (HANDLE ev = EnsureMeasureOverrideDoneEvent()) {
+            ResetEvent(ev);
+        }
         g_pendingMeasureOverride = true;
 
         // Temporarily change the height to force a UI refresh.
@@ -2816,14 +2923,9 @@ void ApplySettingsTBIconSize(int taskbarHeight) {
         SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE,
                     0);
 
-        // Wait for the change to apply.
-        for (int i = 0; i < 100; i++) {
-            if (!g_pendingMeasureOverride) {
-                break;
-            }
-
-            Sleep(100);
-        }
+        // Wait for the change to apply before issuing the second step.
+        WaitForPendingMeasureOverride(3000);
+        preWmMs = static_cast<int64_t>(GetTickCount64() - tPre0);
     }
 
     g_pendingMeasureOverride = true;
@@ -2837,33 +2939,81 @@ void ApplySettingsTBIconSize(int taskbarHeight) {
     }
 
     // Trigger TrayUI::_HandleSettingChange.
-    SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE, 0);
-
-    if (!IsVerticalTaskbar()) {
-        // Wait for the change to apply.
-        for (int i = 0; i < 100; i++) {
-            if (!g_pendingMeasureOverride) {
-                break;
-            }
-
-            Sleep(100);
-        }
+    const ULONGLONG tWm0 = GetTickCount64();
+    void* trayUI =
+        g_unloading.load() ? g_trayUIInstance.load(std::memory_order_acquire)
+                           : nullptr;
+    if (trayUI && TrayUI__HandleSettingChange_Original &&
+        TrayUI__StuckTrayChange_Original) {
+        struct DirectTrayChangeParam {
+            void* trayUI;
+            void* hWnd;
+        } param{
+            .trayUI = trayUI,
+            .hWnd = hTaskbarWnd,
+        };
+        RunFromWindowThread(
+            hTaskbarWnd,
+            [](void* rawParam) {
+                auto* p = static_cast<DirectTrayChangeParam*>(rawParam);
+                const ULONGLONG t0 = GetTickCount64();
+                TrayUI__HandleSettingChange_Original(
+                    p->trayUI, p->hWnd,
+                    reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(WM_SETTINGCHANGE)),
+                    reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(SPI_SETLOGICALDPIOVERRIDE)),
+                    nullptr);
+                const ULONGLONG t1 = GetTickCount64();
+                g_lastHandleSettingOrigMs = static_cast<int64_t>(t1 - t0);
+                TrayUI__StuckTrayChange_Original(p->trayUI);
+                g_lastStuckTrayChangeMs =
+                    static_cast<int64_t>(GetTickCount64() - t1);
+            },
+            &param);
     } else {
-        g_pendingMeasureOverride = false;
+        SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE,
+                    0);
+    }
+    sendWmMs = static_cast<int64_t>(GetTickCount64() - tWm0);
+
+    g_pendingMeasureOverride = false;
+    if (HANDLE ev = g_measureOverrideDoneEvent.load(std::memory_order_acquire)) {
+        SetEvent(ev);
     }
 
-    HWND hReBarWindow32 =
-        FindWindowEx(hTaskbarWnd, nullptr, L"ReBarWindow32", nullptr);
-    if (hReBarWindow32) {
-        HWND hMSTaskSwWClass =
-            FindWindowEx(hReBarWindow32, nullptr, L"MSTaskSwWClass", nullptr);
-        if (hMSTaskSwWClass) {
-            // Trigger CTaskBand::_HandleSyncDisplayChange.
-            SendMessage(hMSTaskSwWClass, 0x452, 3, 0);
+    if (!g_hasDynamicIconScaling) {
+        HWND hReBarWindow32 =
+            FindWindowEx(hTaskbarWnd, nullptr, L"ReBarWindow32", nullptr);
+        if (hReBarWindow32) {
+            HWND hMSTaskSwWClass =
+                FindWindowEx(hReBarWindow32, nullptr, L"MSTaskSwWClass", nullptr);
+            if (hMSTaskSwWClass) {
+                // Trigger CTaskBand::_HandleSyncDisplayChange.
+                const ULONGLONG t0452 = GetTickCount64();
+                SendMessage(hMSTaskSwWClass, 0x452, 3, 0);
+                send0452Ms = static_cast<int64_t>(GetTickCount64() - t0452);
+            }
         }
     }
 
     g_applyingSettings = false;
+    {
+        wchar_t line[320];
+        swprintf_s(
+            line,
+            L"tbicon-timing: unloading=%d from=%d to=%d pre_wm=%lldms send_wm=%lldms "
+            L"handle_orig=%lldms stuck_tray=%lldms wait_measure=%lldms send_0452=%lldms total=%lldms",
+            g_unloading.load() ? 1 : 0, preHeight, taskbarHeight,
+            static_cast<long long>(preWmMs),
+            static_cast<long long>(sendWmMs),
+            static_cast<long long>(g_lastHandleSettingOrigMs.load()),
+            static_cast<long long>(g_lastStuckTrayChangeMs.load()),
+            static_cast<long long>(waitMeasureMs),
+            static_cast<long long>(send0452Ms),
+            static_cast<long long>(GetTickCount64() - tTbTotal0));
+        AppendTextTrace(line);
+    }
 }
 
 bool HookSystemTraySymbols(HMODULE module) {
@@ -3158,8 +3308,8 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
             },
             {
                 {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::ExperienceToggleButton::UpdateButtonPadding(void))"},
-                &ExperienceToggleButton_UpdateButtonPadding_Original,
-                ExperienceToggleButton_UpdateButtonPadding_Hook,
+                &g_experienceToggleButton_UpdateButtonPadding_Addr,
+                nullptr,
             },
             {
                 // Sizes the progress indicator of a taskbar button.
@@ -3247,24 +3397,37 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
 
     // Alias for the extract_mod_symbols.py script.
     using COMBINED_SH = WindhawkUtils::SYMBOL_HOOK;
-    COMBINED_SH allHooks[  //
-        ARRAYSIZE(symbolHooks) + ARRAYSIZE(symbolHooksSystemTray)];
-    int index = 0;
+    std::vector<COMBINED_SH> allHooks;
+    allHooks.reserve(ARRAYSIZE(symbolHooks) + ARRAYSIZE(symbolHooksSystemTray) +
+                     12);
 
     for (auto& hook : symbolHooks) {
-        allHooks[index++] = std::move(hook);
+        allHooks.push_back(std::move(hook));
     }
 
     if (hookSystemTraySymbolsInline) {
         for (auto& hook : symbolHooksSystemTray) {
-            allHooks[index++] = std::move(hook);
+            allHooks.push_back(std::move(hook));
         }
     }
 
-    if (!HookSymbols(module, allHooks, index)) {
+    AppendTaskbarViewDllHooksStartButtonPosition(allHooks);
+
+    if (!HookSymbols(module, allHooks.data(), allHooks.size())) {
         Wh_Log(L"HookSymbols failed");
         return false;
     }
+
+    if (g_experienceToggleButton_UpdateButtonPadding_Addr) {
+        WindhawkUtils::SetFunctionHook(
+            (ExperienceToggleButton_UpdateButtonPadding_t)
+                g_experienceToggleButton_UpdateButtonPadding_Addr,
+            ExperienceToggleButton_UpdateButtonPadding_Hook,
+            &ExperienceToggleButton_UpdateButtonPadding_Original);
+    }
+
+    PostHookTaskbarViewDllSymbolsStartButtonPosition();
+    g_taskbarViewDllLoadedStartButtonPosition = true;
 
     if (TaskListButton_IconHeight_Original) {
         TaskListButton_IconHeight_InitOffsets();
@@ -3408,11 +3571,19 @@ bool HookTaskbarDllSymbolsTBIconSize() {
         },
     };
 
-    if (!HookSymbols(module, taskbarDllHooks, ARRAYSIZE(taskbarDllHooks))) {
+    std::vector<WindhawkUtils::SYMBOL_HOOK> allHooks;
+    allHooks.reserve(ARRAYSIZE(taskbarDllHooks) + 8);
+    for (auto& hook : taskbarDllHooks) {
+        allHooks.push_back(std::move(hook));
+    }
+    AppendTaskbarDllHooksStartButtonPosition(allHooks);
+
+    if (!HookSymbols(module, allHooks.data(), allHooks.size())) {
         Wh_Log(L"HookSymbols failed");
         return false;
     }
 
+    g_unifiedTaskbarDllHooked = true;
     return true;
 }
 
@@ -3669,9 +3840,20 @@ void Wh_ModBeforeUninitTBIconSize() {
 void Wh_ModUninitTBIconSize() {
     
 
-    while (g_hookCallCounter > 0) {
-        Sleep(100);
+    for (int spin = 0; g_hookCallCounter > 0; ++spin) {
+        if (spin < 16) {
+            YieldProcessor();
+        } else {
+            Sleep(1);
+        }
     }
+    if (HANDLE ev = g_measureOverrideDoneEvent.exchange(
+            nullptr, std::memory_order_acq_rel)) {
+        CloseHandle(ev);
+    }
+    g_trayUIInstance.store(nullptr, std::memory_order_release);
+    g_trayUISettingChangeHwnd.store(nullptr, std::memory_order_release);
+    g_cachedPrimaryTaskbarWnd.store(nullptr, std::memory_order_relaxed);
 }
 
 void Wh_ModSettingsChangedTBIconSize() {

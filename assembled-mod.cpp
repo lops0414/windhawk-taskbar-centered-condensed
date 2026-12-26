@@ -245,6 +245,7 @@ Huge thanks to these awesome developers who made this mod possible -- your contr
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 using namespace winrt::Windows::UI::Xaml;
 
@@ -261,6 +262,62 @@ std::atomic<bool> g_taskbarViewDllLoadedTBIconSize;
 std::atomic<bool> g_searchUxUiDllLoaded;
 std::atomic<bool> g_applyingSettings;
 std::atomic<bool> g_pendingMeasureOverride;
+std::atomic<HANDLE> g_measureOverrideDoneEvent{nullptr};
+std::atomic<bool> g_unifiedTaskbarDllHooked{false};
+void* g_experienceToggleButton_UpdateButtonPadding_Addr = nullptr;
+std::atomic<int64_t> g_lastHandleSettingOrigMs{0};
+std::atomic<int64_t> g_lastStuckTrayChangeMs{0};
+std::atomic<HWND> g_cachedPrimaryTaskbarWnd{nullptr};
+std::atomic<void*> g_trayUIInstance{nullptr};
+std::atomic<void*> g_trayUISettingChangeHwnd{nullptr};
+void AppendTextTrace(PCWSTR text);
+using RunFromWindowThreadProc_t = void(WINAPI*)(void* parameter);
+bool RunFromWindowThread(HWND hWnd,
+                         RunFromWindowThreadProc_t proc,
+                         void* procParam);
+
+extern std::atomic<bool> g_taskbarViewDllLoadedStartButtonPosition;
+void AppendTaskbarDllHooksStartButtonPosition(
+    std::vector<WindhawkUtils::SYMBOL_HOOK>& hooks);
+void AppendTaskbarViewDllHooksStartButtonPosition(
+    std::vector<WindhawkUtils::SYMBOL_HOOK>& hooks);
+void PostHookTaskbarViewDllSymbolsStartButtonPosition();
+
+HANDLE EnsureMeasureOverrideDoneEvent() {
+    HANDLE ev = g_measureOverrideDoneEvent.load(std::memory_order_acquire);
+    if (!ev) {
+        HANDLE created = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (created) {
+            HANDLE expected = nullptr;
+            if (!g_measureOverrideDoneEvent.compare_exchange_strong(
+                    expected, created, std::memory_order_acq_rel)) {
+                CloseHandle(created);
+                ev = expected;
+            } else {
+                ev = created;
+            }
+        }
+    }
+    return ev;
+}
+
+void WaitForPendingMeasureOverride(DWORD timeoutMs) {
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    HANDLE ev = g_measureOverrideDoneEvent.load(std::memory_order_acquire);
+    while (g_pendingMeasureOverride.load(std::memory_order_acquire)) {
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            break;
+        }
+        const DWORD remaining = static_cast<DWORD>(deadline - now);
+        if (ev) {
+            WaitForSingleObject(ev, remaining < 50 ? remaining : 50);
+        } else {
+            Sleep(1);
+        }
+    }
+}
+
 std::atomic<bool> g_unloading;
 std::atomic<int> g_hookCallCounter;
 
@@ -611,6 +668,29 @@ FrameworkElement FindChildByClassName(FrameworkElement element,
 }
 
 bool IsVerticalTaskbar() {
+    HWND hWnd = g_cachedPrimaryTaskbarWnd.load(std::memory_order_relaxed);
+    if (!hWnd || !IsWindow(hWnd)) {
+        HWND candidate = nullptr;
+        const DWORD selfPid = GetCurrentProcessId();
+        while ((candidate = FindWindowExW(nullptr, candidate, L"Shell_TrayWnd",
+                                          nullptr)) != nullptr) {
+            DWORD pid = 0;
+            if (GetWindowThreadProcessId(candidate, &pid) && pid == selfPid) {
+                hWnd = candidate;
+                g_cachedPrimaryTaskbarWnd.store(hWnd,
+                                                std::memory_order_relaxed);
+                break;
+            }
+        }
+    }
+    if (hWnd) {
+        RECT rc{};
+        if (GetWindowRect(hWnd, &rc) && (rc.right - rc.left) > 0 &&
+            (rc.bottom - rc.top) > 0) {
+            return (rc.bottom - rc.top) > (rc.right - rc.left);
+        }
+    }
+
     APPBARDATA appBarData = {
         .cbSize = sizeof(APPBARDATA),
     };
@@ -876,10 +956,19 @@ void WINAPI TrayUI__HandleSettingChange_Hook(void* pThis,
                                              void* param4) {
     
 
+    const ULONGLONG t0 = GetTickCount64();
     TrayUI__HandleSettingChange_Original(pThis, param1, param2, param3, param4);
+    const ULONGLONG t1 = GetTickCount64();
+    g_lastHandleSettingOrigMs = static_cast<int64_t>(t1 - t0);
 
     if (g_applyingSettings) {
+        if (pThis) {
+            g_trayUIInstance.store(pThis, std::memory_order_release);
+            g_trayUISettingChangeHwnd.store(param1, std::memory_order_release);
+        }
+        const ULONGLONG t2 = GetTickCount64();
         TrayUI__StuckTrayChange_Original(pThis);
+        g_lastStuckTrayChangeMs = static_cast<int64_t>(GetTickCount64() - t2);
     }
 }
 
@@ -1825,6 +1914,9 @@ int WINAPI TaskbarFrame_MeasureOverride_Hook(
     int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
 
     g_pendingMeasureOverride = false;
+    if (HANDLE ev = g_measureOverrideDoneEvent.load(std::memory_order_acquire)) {
+        SetEvent(ev);
+    }
 
     g_hookCallCounter--;
 
@@ -2983,6 +3075,7 @@ void ApplySettingsTBIconSize(int taskbarHeight) {
         g_taskbarHeight = taskbarHeight;
         return;
     }
+    g_cachedPrimaryTaskbarWnd.store(hTaskbarWnd, std::memory_order_relaxed);
 
     Wh_Log(L"Applying settings for taskbar %08X",
            (DWORD)(DWORD_PTR)hTaskbarWnd);
@@ -3013,9 +3106,23 @@ void ApplySettingsTBIconSize(int taskbarHeight) {
             MulDiv(taskbarRect.bottom - taskbarRect.top, 96, dpiY);
     }
 
+    const ULONGLONG tTbTotal0 = GetTickCount64();
+    const int preHeight = g_taskbarHeight;
+    int64_t preWmMs = 0;
+    int64_t sendWmMs = 0;
+    int64_t waitMeasureMs = 0;
+    int64_t send0452Ms = 0;
+    g_lastHandleSettingOrigMs = 0;
+    g_lastStuckTrayChangeMs = 0;
+
+    const bool isVertical = IsVerticalTaskbar();
     g_applyingSettings = true;
 
-    if (!IsVerticalTaskbar() && taskbarHeight == g_taskbarHeight) {
+    if (!isVertical && taskbarHeight == g_taskbarHeight) {
+        const ULONGLONG tPre0 = GetTickCount64();
+        if (HANDLE ev = EnsureMeasureOverrideDoneEvent()) {
+            ResetEvent(ev);
+        }
         g_pendingMeasureOverride = true;
 
         // Temporarily change the height to force a UI refresh.
@@ -3031,14 +3138,9 @@ void ApplySettingsTBIconSize(int taskbarHeight) {
         SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE,
                     0);
 
-        // Wait for the change to apply.
-        for (int i = 0; i < 100; i++) {
-            if (!g_pendingMeasureOverride) {
-                break;
-            }
-
-            Sleep(100);
-        }
+        // Wait for the change to apply before issuing the second step.
+        WaitForPendingMeasureOverride(3000);
+        preWmMs = static_cast<int64_t>(GetTickCount64() - tPre0);
     }
 
     g_pendingMeasureOverride = true;
@@ -3052,33 +3154,81 @@ void ApplySettingsTBIconSize(int taskbarHeight) {
     }
 
     // Trigger TrayUI::_HandleSettingChange.
-    SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE, 0);
-
-    if (!IsVerticalTaskbar()) {
-        // Wait for the change to apply.
-        for (int i = 0; i < 100; i++) {
-            if (!g_pendingMeasureOverride) {
-                break;
-            }
-
-            Sleep(100);
-        }
+    const ULONGLONG tWm0 = GetTickCount64();
+    void* trayUI =
+        g_unloading.load() ? g_trayUIInstance.load(std::memory_order_acquire)
+                           : nullptr;
+    if (trayUI && TrayUI__HandleSettingChange_Original &&
+        TrayUI__StuckTrayChange_Original) {
+        struct DirectTrayChangeParam {
+            void* trayUI;
+            void* hWnd;
+        } param{
+            .trayUI = trayUI,
+            .hWnd = hTaskbarWnd,
+        };
+        RunFromWindowThread(
+            hTaskbarWnd,
+            [](void* rawParam) {
+                auto* p = static_cast<DirectTrayChangeParam*>(rawParam);
+                const ULONGLONG t0 = GetTickCount64();
+                TrayUI__HandleSettingChange_Original(
+                    p->trayUI, p->hWnd,
+                    reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(WM_SETTINGCHANGE)),
+                    reinterpret_cast<void*>(
+                        static_cast<uintptr_t>(SPI_SETLOGICALDPIOVERRIDE)),
+                    nullptr);
+                const ULONGLONG t1 = GetTickCount64();
+                g_lastHandleSettingOrigMs = static_cast<int64_t>(t1 - t0);
+                TrayUI__StuckTrayChange_Original(p->trayUI);
+                g_lastStuckTrayChangeMs =
+                    static_cast<int64_t>(GetTickCount64() - t1);
+            },
+            &param);
     } else {
-        g_pendingMeasureOverride = false;
+        SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE,
+                    0);
+    }
+    sendWmMs = static_cast<int64_t>(GetTickCount64() - tWm0);
+
+    g_pendingMeasureOverride = false;
+    if (HANDLE ev = g_measureOverrideDoneEvent.load(std::memory_order_acquire)) {
+        SetEvent(ev);
     }
 
-    HWND hReBarWindow32 =
-        FindWindowEx(hTaskbarWnd, nullptr, L"ReBarWindow32", nullptr);
-    if (hReBarWindow32) {
-        HWND hMSTaskSwWClass =
-            FindWindowEx(hReBarWindow32, nullptr, L"MSTaskSwWClass", nullptr);
-        if (hMSTaskSwWClass) {
-            // Trigger CTaskBand::_HandleSyncDisplayChange.
-            SendMessage(hMSTaskSwWClass, 0x452, 3, 0);
+    if (!g_hasDynamicIconScaling) {
+        HWND hReBarWindow32 =
+            FindWindowEx(hTaskbarWnd, nullptr, L"ReBarWindow32", nullptr);
+        if (hReBarWindow32) {
+            HWND hMSTaskSwWClass =
+                FindWindowEx(hReBarWindow32, nullptr, L"MSTaskSwWClass", nullptr);
+            if (hMSTaskSwWClass) {
+                // Trigger CTaskBand::_HandleSyncDisplayChange.
+                const ULONGLONG t0452 = GetTickCount64();
+                SendMessage(hMSTaskSwWClass, 0x452, 3, 0);
+                send0452Ms = static_cast<int64_t>(GetTickCount64() - t0452);
+            }
         }
     }
 
     g_applyingSettings = false;
+    {
+        wchar_t line[320];
+        swprintf_s(
+            line,
+            L"tbicon-timing: unloading=%d from=%d to=%d pre_wm=%lldms send_wm=%lldms "
+            L"handle_orig=%lldms stuck_tray=%lldms wait_measure=%lldms send_0452=%lldms total=%lldms",
+            g_unloading.load() ? 1 : 0, preHeight, taskbarHeight,
+            static_cast<long long>(preWmMs),
+            static_cast<long long>(sendWmMs),
+            static_cast<long long>(g_lastHandleSettingOrigMs.load()),
+            static_cast<long long>(g_lastStuckTrayChangeMs.load()),
+            static_cast<long long>(waitMeasureMs),
+            static_cast<long long>(send0452Ms),
+            static_cast<long long>(GetTickCount64() - tTbTotal0));
+        AppendTextTrace(line);
+    }
 }
 
 bool HookSystemTraySymbols(HMODULE module) {
@@ -3373,8 +3523,8 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
             },
             {
                 {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::ExperienceToggleButton::UpdateButtonPadding(void))"},
-                &ExperienceToggleButton_UpdateButtonPadding_Original,
-                ExperienceToggleButton_UpdateButtonPadding_Hook,
+                &g_experienceToggleButton_UpdateButtonPadding_Addr,
+                nullptr,
             },
             {
                 // Sizes the progress indicator of a taskbar button.
@@ -3462,24 +3612,37 @@ bool HookTaskbarViewDllSymbols(HMODULE module,
 
     // Alias for the extract_mod_symbols.py script.
     using COMBINED_SH = WindhawkUtils::SYMBOL_HOOK;
-    COMBINED_SH allHooks[  //
-        ARRAYSIZE(symbolHooks) + ARRAYSIZE(symbolHooksSystemTray)];
-    int index = 0;
+    std::vector<COMBINED_SH> allHooks;
+    allHooks.reserve(ARRAYSIZE(symbolHooks) + ARRAYSIZE(symbolHooksSystemTray) +
+                     12);
 
     for (auto& hook : symbolHooks) {
-        allHooks[index++] = std::move(hook);
+        allHooks.push_back(std::move(hook));
     }
 
     if (hookSystemTraySymbolsInline) {
         for (auto& hook : symbolHooksSystemTray) {
-            allHooks[index++] = std::move(hook);
+            allHooks.push_back(std::move(hook));
         }
     }
 
-    if (!HookSymbols(module, allHooks, index)) {
+    AppendTaskbarViewDllHooksStartButtonPosition(allHooks);
+
+    if (!HookSymbols(module, allHooks.data(), allHooks.size())) {
         Wh_Log(L"HookSymbols failed");
         return false;
     }
+
+    if (g_experienceToggleButton_UpdateButtonPadding_Addr) {
+        WindhawkUtils::SetFunctionHook(
+            (ExperienceToggleButton_UpdateButtonPadding_t)
+                g_experienceToggleButton_UpdateButtonPadding_Addr,
+            ExperienceToggleButton_UpdateButtonPadding_Hook,
+            &ExperienceToggleButton_UpdateButtonPadding_Original);
+    }
+
+    PostHookTaskbarViewDllSymbolsStartButtonPosition();
+    g_taskbarViewDllLoadedStartButtonPosition = true;
 
     if (TaskListButton_IconHeight_Original) {
         TaskListButton_IconHeight_InitOffsets();
@@ -3623,11 +3786,19 @@ bool HookTaskbarDllSymbolsTBIconSize() {
         },
     };
 
-    if (!HookSymbols(module, taskbarDllHooks, ARRAYSIZE(taskbarDllHooks))) {
+    std::vector<WindhawkUtils::SYMBOL_HOOK> allHooks;
+    allHooks.reserve(ARRAYSIZE(taskbarDllHooks) + 8);
+    for (auto& hook : taskbarDllHooks) {
+        allHooks.push_back(std::move(hook));
+    }
+    AppendTaskbarDllHooksStartButtonPosition(allHooks);
+
+    if (!HookSymbols(module, allHooks.data(), allHooks.size())) {
         Wh_Log(L"HookSymbols failed");
         return false;
     }
 
+    g_unifiedTaskbarDllHooked = true;
     return true;
 }
 
@@ -3884,9 +4055,20 @@ void Wh_ModBeforeUninitTBIconSize() {
 void Wh_ModUninitTBIconSize() {
     
 
-    while (g_hookCallCounter > 0) {
-        Sleep(100);
+    for (int spin = 0; g_hookCallCounter > 0; ++spin) {
+        if (spin < 16) {
+            YieldProcessor();
+        } else {
+            Sleep(1);
+        }
     }
+    if (HANDLE ev = g_measureOverrideDoneEvent.exchange(
+            nullptr, std::memory_order_acq_rel)) {
+        CloseHandle(ev);
+    }
+    g_trayUIInstance.store(nullptr, std::memory_order_release);
+    g_trayUISettingChangeHwnd.store(nullptr, std::memory_order_release);
+    g_cachedPrimaryTaskbarWnd.store(nullptr, std::memory_order_relaxed);
 }
 
 void Wh_ModSettingsChangedTBIconSize() {
@@ -3926,6 +4108,7 @@ DispatcherTimer debounceTimer{nullptr};
 #include <limits>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <dwmapi.h>
 #include <roapi.h>
@@ -3967,7 +4150,27 @@ Target g_target;
 
 std::atomic<bool> g_taskbarViewDllLoadedStartButtonPosition;
 std::atomic<bool> g_taskbarViewRetryStop{false};
+std::atomic<HANDLE> g_taskbarViewRetryStopEvent{nullptr};
+std::atomic<bool> g_anyStartBtnCallbackScheduled{false};
 std::thread g_taskbarViewRetryThread;
+
+void SignalTaskbarViewRetryStop() {
+    g_taskbarViewRetryStop = true;
+    if (HANDLE ev = g_taskbarViewRetryStopEvent.load(std::memory_order_acquire)) {
+        SetEvent(ev);
+    }
+}
+
+void JoinTaskbarViewRetryThread() {
+    SignalTaskbarViewRetryStop();
+    if (g_taskbarViewRetryThread.joinable()) {
+        g_taskbarViewRetryThread.join();
+    }
+    if (HANDLE ev = g_taskbarViewRetryStopEvent.exchange(
+            nullptr, std::memory_order_acq_rel)) {
+        CloseHandle(ev);
+    }
+}
 thread_local bool g_TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride;
 thread_local bool g_inShowStartButtonContextMenu;
 
@@ -4353,6 +4556,7 @@ void ApplyWidgetMargin(FrameworkElement element) {
 // current layout pass (changing margins during arrange would re-enter layout).
 void ScheduleOnTaskbarThread(FrameworkElement element,
                              void (*func)(FrameworkElement)) {
+    g_anyStartBtnCallbackScheduled = true;
     element.Dispatcher().TryRunAsync(
         winrt::Windows::UI::Core::CoreDispatcherPriority::High,
         [element, func]() { func(element); });
@@ -4606,6 +4810,9 @@ bool RunFromWindowThread(HWND hWnd,
 }
 
 void ApplySettingsFromTaskbarThread() {
+    if (g_unloading) {
+        return;
+    }
     Wh_Log(L"Applying settings");
 
     EnumThreadWindows(
@@ -4635,15 +4842,15 @@ if (!xamlRootContent) {
 g_already_requested_debounce_initializing=false;
 return TRUE;
 }
-if (!debounceTimer) {
-     xamlRootContent.Dispatcher().TryRunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High, [xamlRootContent]() {
-     InitializeDebounce();
-  });
-  return TRUE;
-}
 if (xamlRootContent && xamlRootContent.Dispatcher()) {
 std::wstring monitorName = GetMonitorName(hWnd);
   xamlRootContent.Dispatcher().TryRunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::High, [xamlRootContent,monitorName]() {
+    if (g_unloading) {
+      return;
+    }
+    if (!debounceTimer) {
+      InitializeDebounce();
+    }
     if (!ApplyStyle(xamlRootContent,monitorName)) {
       Wh_Log(L"ApplyStyles failed");
     }
@@ -4966,30 +5173,11 @@ using AugmentedEntryPointButton_UpdateButtonPadding_t =
 AugmentedEntryPointButton_UpdateButtonPadding_t
     AugmentedEntryPointButton_UpdateButtonPadding_Original;
 void WINAPI AugmentedEntryPointButton_UpdateButtonPadding_Hook_StartButtonPosition(void* pThis) {
+    // Upstream taskbar-start-button-position adds margin.Left = 44 to make room
+    // for a Start button pinned at taskbar x=0. Our dock never pins Start outside
+    // the pill, and writing margin.Left = 44 leaves the weather widget offset
+    // from the left edge after unload.
     AugmentedEntryPointButton_UpdateButtonPadding_Original(pThis);
-
-    if (g_unloading) {
-        return;
-    }
-
-    FrameworkElement button = nullptr;
-    ((IUnknown**)pThis)[1]->QueryInterface(winrt::guid_of<FrameworkElement>(),
-                                           winrt::put_abi(button));
-    if (!button) {
-        return;
-    }
-
-    button.Dispatcher().TryRunAsync(
-        winrt::Windows::UI::Core::CoreDispatcherPriority::High, [button]() {
-            auto offset = button.ActualOffset();
-            if (offset.x != 0 || offset.y != 0) {
-                return;
-            }
-
-            auto margin = button.Margin();
-            margin.Left = 44;
-            button.Margin(margin);
-        });
 }
 
 // The alignment above is read while the context menu coroutine resumes (after
@@ -5139,7 +5327,44 @@ void WINAPI TrayUI__OnDPIChanged_WithoutArgs_Hook(void* pThis) {
                TrayUI__OnDPIChanged_WithoutArgs_Original(pThis);
                g_invalidateDimensions = true;
             }
+void AppendTaskbarDllHooksStartButtonPosition(
+    std::vector<WindhawkUtils::SYMBOL_HOOK>& hooks) {
+    WindhawkUtils::SYMBOL_HOOK taskbarDllCoreHooks[] = {
+        {
+            {LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"},
+            &CTaskBand_ITaskListWndSite_vftable,
+        },
+        {
+            {LR"(const CSecondaryTaskBand::`vftable'{for `ITaskListWndSite'})"},
+            &CSecondaryTaskBand_ITaskListWndSite_vftable,
+        },
+        {
+            {LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CTaskBand::GetTaskbarHost(void)const )"},
+            &CTaskBand_GetTaskbarHost_Original,
+        },
+        {
+            {LR"(public: int __cdecl TaskbarHost::FrameHeight(void)const )"},
+            &TaskbarHost_FrameHeight_Original,
+        },
+        {
+            {LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CSecondaryTaskBand::GetTaskbarHost(void)const )"},
+            &CSecondaryTaskBand_GetTaskbarHost_Original,
+        },
+        {
+            {LR"(public: void __cdecl std::_Ref_count_base::_Decref(void))"},
+            &std__Ref_count_base__Decref_Original,
+        },
+    };
+    for (auto& hook : taskbarDllCoreHooks) {
+        hooks.push_back(std::move(hook));
+    }
+}
+
 bool HookTaskbarDllSymbolsStartButtonPosition() {
+    if (g_unifiedTaskbarDllHooked.load()) {
+        return true;
+    }
+
     HMODULE module =
         LoadLibraryEx(L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module) {
@@ -5147,131 +5372,13 @@ bool HookTaskbarDllSymbolsStartButtonPosition() {
         return false;
     }
 
-    WindhawkUtils::SYMBOL_HOOK taskbarDllHooks[] = {{{LR"(public: virtual void __cdecl CTaskBand::RemoveIcon(struct ITaskItem *))"}, &CTaskBand_RemoveIcon_WithArgs_Original, CTaskBand_RemoveIcon_WithArgs_Hook},
+    std::vector<WindhawkUtils::SYMBOL_HOOK> taskbarDllCoreHooks;
+    AppendTaskbarDllHooksStartButtonPosition(taskbarDllCoreHooks);
 
-    {{LR"(protected: void __cdecl CTaskBand::_UpdateItemIcon(struct ITaskGroup *,struct ITaskItem *))"}, &CTaskBand__UpdateItemIcon_WithArgs_Original, CTaskBand__UpdateItemIcon_WithArgs_Hook},
-
-    {
-        {LR"(protected: static __int64 __cdecl CImpWndProc::s_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CImpWndProc__WndProc_Original,
-        CImpWndProc__WndProc_Hook,
-    },
-    {
-        {LR"(protected: static __int64 __cdecl CTraySearchControl::s_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CTraySearchControl__WndProc_Original,
-        CTraySearchControl__WndProc_Hook,
-    },
-    {
-        {LR"(private: virtual __int64 __cdecl CSecondaryTaskBand::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CSecondaryTaskBand__WndProc_Original,
-        CSecondaryTaskBand__WndProc_Hook,
-    },
-    {
-        {LR"(protected: virtual __int64 __cdecl CTaskBand::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CTaskBand__WndProc_Original,
-        CTaskBand__WndProc_Hook,
-    },
-
-    {
-        {LR"(protected: virtual __int64 __cdecl CTaskListWnd::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CTaskListWnd__WndProc_Original,
-        CTaskListWnd__WndProc_Hook,
-    },
-
-    /////////////////////////////////////
-    {
-        {LR"(protected: long __cdecl CTaskBand::_InsertItem(struct HWND__ *,struct ITaskItem * *,struct HWND__ *,struct HWND__ *))"},
-        &CTaskBand__InsertItem_Original,
-        CTaskBand__InsertItem_Hook,
-    },
-
-    {
-        {LR"(protected: void __cdecl CTaskBand::_UpdateAllIcons(void))"},
-        &CTaskBand__UpdateAllIcons_Original,
-        CTaskBand__UpdateAllIcons_Hook,
-    },
-
-    {
-        {LR"(public: virtual void __cdecl CTaskBand::TaskOrderChanged(struct ITaskGroup *,int))"},
-        &CTaskBand__TaskOrderChanged_Original,
-        CTaskBand__TaskOrderChanged_Hook,
-    },
-
-    {
-        {LR"(protected: void __cdecl CTaskBand::_ProcessWindowDestroyed(struct HWND__ *))"},
-        &CTaskBand__ProcessWindowDestroyed_Original,
-        CTaskBand__ProcessWindowDestroyed_Hook,
-    },
-
-    {
-        {LR"(public: void __cdecl TrayUI::_Hide(void))"},
-        &TrayUI__Hide_Original,
-        TrayUI__Hide_Hook,
-    },
-    {
-        {LR"(private: void __cdecl CSecondaryTray::_AutoHide(bool))"},
-        &CSecondaryTray__AutoHide_Original,
-        CSecondaryTray__AutoHide_Hook,
-    },
-
-    {
-        {LR"(public: virtual __int64 __cdecl TrayUI::WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64,bool *))"},
-        &TrayUI_WndProc_Original,
-        TrayUI_WndProc_Hook,
-    },
-    {
-        {LR"(private: virtual __int64 __cdecl CSecondaryTray::v_WndProc(struct HWND__ *,unsigned int,unsigned __int64,__int64))"},
-        &CSecondaryTray_v_WndProc_Original,
-        CSecondaryTray_v_WndProc_Hook,
-    },
-    {
-        {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::WindowsUdk::UI::Shell::implementation::TaskbarSettings,struct winrt::WindowsUdk::UI::Shell::ITaskbarSettings>::get_Alignment(int *))"},
-        &ITaskbarSettings_get_Alignment_Original,
-        ITaskbarSettings_get_Alignment_Hook,
-    },
-    {
-        {LR"(protected: long __cdecl CTaskListWnd::_ComputeJumpViewPosition(struct ITaskBtnGroup *,int,struct Windows::Foundation::Point &,enum Windows::UI::Xaml::HorizontalAlignment &,enum Windows::UI::Xaml::VerticalAlignment &)const )"},
-        &CTaskListWnd_ComputeJumpViewPosition_Original,
-        CTaskListWnd_ComputeJumpViewPosition_Hook,
-    },
-    {{LR"(public: void __cdecl TrayUI::_OnDPIChanged(void))"}, &TrayUI__OnDPIChanged_WithoutArgs_Original, TrayUI__OnDPIChanged_WithoutArgs_Hook},
-    };
-
-    WindhawkUtils::SYMBOL_HOOK taskbarDllCoreHooks[] = {
-    {
-                {LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"},
-                &CTaskBand_ITaskListWndSite_vftable,
-            },
-    {
-                {LR"(const CSecondaryTaskBand::`vftable'{for `ITaskListWndSite'})"},
-                &CSecondaryTaskBand_ITaskListWndSite_vftable,
-            },
-    {
-                {LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CTaskBand::GetTaskbarHost(void)const )"},
-                &CTaskBand_GetTaskbarHost_Original,
-            },
-    {
-                {LR"(public: int __cdecl TaskbarHost::FrameHeight(void)const )"},
-                &TaskbarHost_FrameHeight_Original,
-            },
-    {
-                {LR"(public: virtual class std::shared_ptr<class TaskbarHost> __cdecl CSecondaryTaskBand::GetTaskbarHost(void)const )"},
-                &CSecondaryTaskBand_GetTaskbarHost_Original,
-            },
-    {
-                {LR"(public: void __cdecl std::_Ref_count_base::_Decref(void))"},
-                &std__Ref_count_base__Decref_Original,
-            },
-    };
-
-    if (!HookSymbols(module, taskbarDllCoreHooks,
-                     ARRAYSIZE(taskbarDllCoreHooks))) {
+    if (!HookSymbols(module, taskbarDllCoreHooks.data(),
+                     taskbarDllCoreHooks.size())) {
         Wh_Log(L"taskbar.dll core hooks failed");
         return false;
-    }
-
-    if (!HookSymbols(module, taskbarDllHooks, ARRAYSIZE(taskbarDllHooks))) {
-        Wh_Log(L"taskbar.dll extra hooks failed, continuing without them");
     }
 
     return true;
@@ -5312,58 +5419,87 @@ static void WINAPI TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook
   ApplySettingsDebounced(300);
   return;
 }
-bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {
-    // Taskbar.View.dll
-    WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {{{LR"(public: static void __cdecl TaskbarTelemetry::StartItemEntranceAnimation<bool const &>(bool const &))"}, &orig_StartItemEntranceAnimation, Hook_StartItemEntranceAnimation_call, true},
-
-    {{LR"(public: static void __cdecl TaskbarTelemetry::StartItemPlateEntranceAnimation<bool const &>(bool const &))"}, &orig_StartItemPlateEntranceAnimation, Hook_StartItemPlateEntranceAnimation_call, true},
-
-    {{LR"(public: static void __cdecl TaskbarTelemetry::StartHideAnimationCompleted(void))"}, &TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original, TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook, true},
-
-    {{LR"(public: static void __cdecl TaskbarTelemetry::StartEntranceAnimationCompleted(void))"}, &TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original, TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Hook},
-    {
-                {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::AugmentedEntryPointButton::UpdateButtonPadding(void))"},
-                &AugmentedEntryPointButton_UpdateButtonPadding_Original,
-                AugmentedEntryPointButton_UpdateButtonPadding_Hook_StartButtonPosition,
-            },
+void AppendTaskbarViewDllHooksStartButtonPosition(
+    std::vector<WindhawkUtils::SYMBOL_HOOK>& hooks) {
+    WindhawkUtils::SYMBOL_HOOK symbolHooks[] = {
+        {{LR"(public: static void __cdecl TaskbarTelemetry::StartItemEntranceAnimation<bool const &>(bool const &))"},
+         &orig_StartItemEntranceAnimation, Hook_StartItemEntranceAnimation_call,
+         true},
+        {{LR"(public: static void __cdecl TaskbarTelemetry::StartItemPlateEntranceAnimation<bool const &>(bool const &))"},
+         &orig_StartItemPlateEntranceAnimation,
+         Hook_StartItemPlateEntranceAnimation_call, true},
+        {{LR"(public: static void __cdecl TaskbarTelemetry::StartHideAnimationCompleted(void))"},
+         &TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Original,
+         TaskbarTelemetry_StartHideAnimationCompleted_WithoutArgs_Hook, true},
+        {{LR"(public: static void __cdecl TaskbarTelemetry::StartEntranceAnimationCompleted(void))"},
+         &TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Original,
+         TaskbarTelemetry_StartEntranceAnimationCompleted_WithoutArgs_Hook,
+         true},
+        {
+            {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::AugmentedEntryPointButton::UpdateButtonPadding(void))"},
+            &AugmentedEntryPointButton_UpdateButtonPadding_Original,
+            AugmentedEntryPointButton_UpdateButtonPadding_Hook_StartButtonPosition,
+            true,
+        },
     };
 
     WindhawkUtils::SYMBOL_HOOK symbolHooksCore[] = {
-    {
-                {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayout,struct winrt::Microsoft::UI::Xaml::Controls::IVirtualizingLayoutOverrides>::ArrangeOverride(void *,struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
-                &TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Original,
-                TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook,
-            },
-    {
-                {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::ExperienceToggleButton::UpdateButtonPadding(void))"},
-                &ExperienceToggleButton_UpdateButtonPadding_Original_StartButtonPosition,
-                ExperienceToggleButton_UpdateButtonPadding_Hook_StartButtonPosition,
-            },
-    {
-                {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarFrame,struct winrt::Taskbar::ITaskbarFrame>::get_Alignment(int *))"},
-                &TaskbarFrame_get_Alignment_Original,
-                TaskbarFrame_get_Alignment_Hook,
-            },
-    {
-                {LR"(static  winrt::Taskbar::implementation::ContextMenus::ShowStartButtonContextMenuAsync$_ResumeCoro$1())"},
-                &ShowStartButtonContextMenuResumeCoro_Original,
-                ShowStartButtonContextMenuResumeCoro_Hook,
-            },
-    {
-                {LR"(public: class std::vector<struct winrt::Windows::Foundation::Rect,class std::allocator<struct winrt::Windows::Foundation::Rect> > const & __cdecl winrt::Taskbar::implementation::TaskbarFrame::ChildItemBounds(void)const )"},
-                &TaskbarFrame_ChildItemBounds_Original,
-                TaskbarFrame_ChildItemBounds_Hook,
-                true,
-            },
+        {
+            {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarCollapsibleLayout,struct winrt::Microsoft::UI::Xaml::Controls::IVirtualizingLayoutOverrides>::ArrangeOverride(void *,struct winrt::Windows::Foundation::Size,struct winrt::Windows::Foundation::Size *))"},
+            &TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Original,
+            TaskbarCollapsibleLayoutXamlTraits_ArrangeOverride_Hook,
+        },
+        {
+            {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarFrame,struct winrt::Taskbar::ITaskbarFrame>::get_Alignment(int *))"},
+            &TaskbarFrame_get_Alignment_Original,
+            TaskbarFrame_get_Alignment_Hook,
+        },
+        {
+            {LR"(static  winrt::Taskbar::implementation::ContextMenus::ShowStartButtonContextMenuAsync$_ResumeCoro$1())"},
+            &ShowStartButtonContextMenuResumeCoro_Original,
+            ShowStartButtonContextMenuResumeCoro_Hook,
+        },
+        {
+            {LR"(public: class std::vector<struct winrt::Windows::Foundation::Rect,class std::allocator<struct winrt::Windows::Foundation::Rect> > const & __cdecl winrt::Taskbar::implementation::TaskbarFrame::ChildItemBounds(void)const )"},
+            &TaskbarFrame_ChildItemBounds_Original,
+            TaskbarFrame_ChildItemBounds_Hook,
+            true,
+        },
     };
 
-    if (!HookSymbols(module, symbolHooksCore, ARRAYSIZE(symbolHooksCore))) {
+    for (auto& hook : symbolHooksCore) {
+        hooks.push_back(std::move(hook));
+    }
+    for (auto& hook : symbolHooks) {
+        hooks.push_back(std::move(hook));
+    }
+}
+
+void PostHookTaskbarViewDllSymbolsStartButtonPosition() {
+    if (g_experienceToggleButton_UpdateButtonPadding_Addr) {
+        WindhawkUtils::SetFunctionHook(
+            (ExperienceToggleButton_UpdateButtonPadding_t)
+                g_experienceToggleButton_UpdateButtonPadding_Addr,
+            ExperienceToggleButton_UpdateButtonPadding_Hook_StartButtonPosition,
+            &ExperienceToggleButton_UpdateButtonPadding_Original_StartButtonPosition);
+    }
+}
+
+bool HookTaskbarViewDllSymbolsStartButtonPosition(HMODULE module) {
+    // Taskbar.View.dll standalone fallback (normally hooked in a single
+    // unified batch by HookTaskbarViewDllSymbols).
+    std::vector<WindhawkUtils::SYMBOL_HOOK> hooks;
+    hooks.reserve(10);
+    AppendTaskbarViewDllHooksStartButtonPosition(hooks);
+    hooks.push_back({
+        {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::ExperienceToggleButton::UpdateButtonPadding(void))"},
+        &ExperienceToggleButton_UpdateButtonPadding_Original_StartButtonPosition,
+        ExperienceToggleButton_UpdateButtonPadding_Hook_StartButtonPosition,
+    });
+
+    if (!HookSymbols(module, hooks.data(), hooks.size())) {
         Wh_Log(L"Taskbar.View core hooks failed");
         return false;
-    }
-
-    if (!HookSymbols(module, symbolHooks, ARRAYSIZE(symbolHooks))) {
-        Wh_Log(L"Taskbar.View extra hooks failed, continuing without them");
     }
 
     return true;
@@ -6258,21 +6394,25 @@ BOOL Wh_ModInitStartButtonPosition() {
         Wh_Log(L"HookTwinuiPcshellSymbols failed");
     }
 
-    if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
-        g_taskbarViewDllLoadedStartButtonPosition = true;
-        if (!HookTaskbarViewDllSymbolsStartButtonPosition(taskbarViewModule)) {
-            return FALSE;
-        }
-    } else {
-        Wh_Log(L"Taskbar view module not loaded yet");
+    if (!g_taskbarViewDllLoadedStartButtonPosition) {
+        if (HMODULE taskbarViewModule = GetTaskbarViewModuleHandle()) {
+            g_taskbarViewDllLoadedStartButtonPosition = true;
+            if (!HookTaskbarViewDllSymbolsStartButtonPosition(
+                    taskbarViewModule)) {
+                return FALSE;
+            }
+        } else {
+            Wh_Log(L"Taskbar view module not loaded yet");
 
-        HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
-        auto pKernelBaseLoadLibraryExW =
-            (decltype(&LoadLibraryExW))GetProcAddress(kernelBaseModule,
-                                                      "LoadLibraryExW");
-        WindhawkUtils::SetFunctionHook(pKernelBaseLoadLibraryExW,
-                                       LoadLibraryExW_Hook_StartButtonPosition,
-                                       &LoadLibraryExW_Original);
+            HMODULE kernelBaseModule = GetModuleHandle(L"kernelbase.dll");
+            auto pKernelBaseLoadLibraryExW =
+                (decltype(&LoadLibraryExW))GetProcAddress(kernelBaseModule,
+                                                          "LoadLibraryExW");
+            WindhawkUtils::SetFunctionHook(
+                pKernelBaseLoadLibraryExW,
+                LoadLibraryExW_Hook_StartButtonPosition,
+                &LoadLibraryExW_Original);
+        }
     }
 
     HMODULE dwmapiModule =
@@ -6308,25 +6448,42 @@ void Wh_ModAfterInitStartButtonPosition() {
                 // Explorer was just started: Taskbar.View.dll loads after this point.
                 // The LoadLibraryExW hook is not reliable here - another mod hooks the
                 // same function - so poll for the module as well.
+                JoinTaskbarViewRetryThread();
                 g_taskbarViewRetryStop = false;
-                if (g_taskbarViewRetryThread.joinable()) {
-                    g_taskbarViewRetryThread.join();
-                }
-                g_taskbarViewRetryThread = std::thread([] {
-                    for (int attempt = 0; attempt < 30; ++attempt) {
+                HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                g_taskbarViewRetryStopEvent.store(stopEvent,
+                                                  std::memory_order_release);
+                g_taskbarViewRetryThread = std::thread([stopEvent] {
+                    for (int attempt = 0; attempt < 60; ++attempt) {
                         if (g_taskbarViewDllLoadedStartButtonPosition.load() ||
                             g_unloading.load() || g_taskbarViewRetryStop.load()) {
                             return;
                         }
-                        for (int slice = 0; slice < 25; ++slice) {
-                            if (g_taskbarViewRetryStop.load() || g_unloading.load()) return;
-                            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        if (stopEvent) {
+                            WaitForSingleObject(stopEvent, 250);
+                        } else {
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(50));
                         }
                         if (g_taskbarViewRetryStop.load() || g_unloading.load()) return;
                         HMODULE module = GetTaskbarViewModuleHandle();
                         if (!module) continue;
                         if (g_taskbarViewRetryStop.load() || g_unloading.load() ||
                             g_taskbarViewDllLoadedStartButtonPosition.load()) {
+                            return;
+                        }
+                        if (!g_taskbarViewDllLoadedTBIconSize.exchange(true)) {
+                            Wh_Log(L"Got Taskbar.View.dll (retry unified)");
+                            bool hookSystemTraySymbolsInline =
+                                !g_systemTrayModuleHooked &&
+                                GetSystemTrayModuleHandle() == module &&
+                                !g_systemTrayModuleHooked.exchange(true);
+                            if (HookTaskbarViewDllSymbols(
+                                    module, hookSystemTraySymbolsInline) &&
+                                !g_taskbarViewRetryStop.load() &&
+                                !g_unloading.load()) {
+                                Wh_ApplyHookOperations();
+                            }
                             return;
                         }
                         if (g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) return;
@@ -6361,15 +6518,14 @@ void Wh_ModBeforeUninitStartButtonPosition() {
     
 
     g_unloading = true;
-    g_taskbarViewRetryStop = true;
-    if (g_taskbarViewRetryThread.joinable()) {
-        g_taskbarViewRetryThread.join();
-    }
+    JoinTaskbarViewRetryThread();
 
     if (g_target == Target::Explorer) {
-        HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
-        if (hTaskbarWnd) {
-            ApplySettingsStartButtonPosition(hTaskbarWnd);
+        if (g_anyStartBtnCallbackScheduled.load()) {
+            HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+            if (hTaskbarWnd) {
+                ApplySettingsStartButtonPosition(hTaskbarWnd);
+            }
         }
     } else if (g_target == Target::StartMenuExperienceHost) {
         HWND hCoreWnd = StartMenuUI::GetCoreWnd();
@@ -6382,10 +6538,7 @@ void Wh_ModBeforeUninitStartButtonPosition() {
 }
 
 void Wh_ModUninitStartButtonPosition() {
-    g_taskbarViewRetryStop = true;
-    if (g_taskbarViewRetryThread.joinable()) {
-        g_taskbarViewRetryThread.join();
-    }
+    JoinTaskbarViewRetryThread();
     if (g_target == Target::Explorer) {
         RestoreMenuPositions();
     }
@@ -6975,6 +7128,7 @@ bool RegexMatchInsensitive(const std::wstring& haystack, const std::wstring& pat
 //------- end: mod-parts/utils-string.cpp -------
 //------- source: mod-parts/utils-debouncer.cpp | upstream: no (hand-written in this repository) -------
 void AppendTextTrace(PCWSTR text);
+bool OnUiThread();
 std::atomic<bool> g_scheduled_low_priority_update = false;
 int debounceDelayMs = 300;
 winrt::event_token debounceToken{};
@@ -7015,7 +7169,9 @@ void CleanupDebounce() {
     debounceTimer = nullptr;
   };
   try {
-    if (auto debounceHwnd = FindCurrentProcessTaskbarWnd()) {
+    if (OnUiThread()) {
+      clearOnUiThread();
+    } else if (auto debounceHwnd = FindCurrentProcessTaskbarWnd()) {
       RunFromWindowThread(debounceHwnd, [](void*) {
         g_scheduled_low_priority_update = false;
         if (debounceTimer) {
@@ -7039,6 +7195,9 @@ void CleanupDebounce() {
   }
 }
 void ApplySettingsDebounced(int delayMs) {
+  if (g_unloading) {
+    return;
+  }
   HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
   if (!hTaskbarWnd) {
     Wh_Log(L"ApplySettingsDebounced aborted: could not find hTaskbarWnd");
@@ -7107,6 +7266,13 @@ void WINAPI StartDocked__StartSizingFrame_UpdateWindowRegion_WithArgs_Hook(void*
   }
 }
 std::atomic<int64_t> g_update_flag_set_time_ms = 0;
+std::atomic<int64_t> g_initStartMs{0};
+std::atomic<int64_t> g_initPreloadMs{0};
+std::atomic<int64_t> g_initHooksDoneMs{0};
+std::atomic<int64_t> g_afterInitStartMs{0};
+std::atomic<int64_t> g_afterInitTbIconMs{0};
+std::atomic<int64_t> g_afterInitStartBtnMs{0};
+std::atomic<bool> g_initTimingLogged{false};
 int64_t NowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 bool SyncNotificationCenterWindowPosition(bool restoreOriginal);
@@ -7114,6 +7280,8 @@ void TraceShellExperienceHostWindows();
 void AppendTextTrace(PCWSTR text);
 void RunUndoLog();
 void RunUndoLogOnUiThread();
+void RunUndoLogAndReleaseOnUiThread();
+void ReleaseUiOwnedReferencesOnUiThread();
 void RememberUiDispatcherQueue();
 void RefreshCachedFlyoutSettings();
 void RecordUndo(std::wstring key, std::function<void()> undo);
@@ -7136,6 +7304,7 @@ constexpr UINT kDockGapAppBarCallback = WM_USER + 0x57;
 constexpr PCWSTR kDockGapAppBarClass = L"WinDockR30GapAppBar";
 std::thread g_dockGapThread;
 std::atomic<bool> g_dockGapStop{false};
+std::atomic<HANDLE> g_dockGapWakeEvent{nullptr};
 std::atomic<int> g_dockGapTargetBottomPx{0};
 std::atomic<int> g_dockGapAppliedBottomPx{0};
 std::atomic<double> g_dockGapPillTopDip{0.0};
@@ -7233,13 +7402,21 @@ void PublishDockGapReservation(HWND taskbarWnd, double scale, double pillTopDip,
   g_dockGapScreenBottomDip.store(screenBottomDip);
   g_dockGapTargetTopDip.store(desiredMaxBottomDip);
   g_dockGapScale.store(scale);
-  g_dockGapTargetBottomPx.store(targetPx);
+  if (g_dockGapTargetBottomPx.exchange(targetPx) != targetPx) {
+    if (HANDLE ev = g_dockGapWakeEvent.load(std::memory_order_acquire)) {
+      SetEvent(ev);
+    }
+  }
 }
 
 void StartDockGapAppBar() {
   if (g_PartialMode || g_unloading || g_backgroundWorkersTerminal.load() || g_dockGapThread.joinable()) return;
   g_dockGapStop = false;
-  g_dockGapThread = std::thread([] {
+  HANDLE wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (HANDLE oldEv = g_dockGapWakeEvent.exchange(wakeEvent, std::memory_order_acq_rel)) {
+    CloseHandle(oldEv);
+  }
+  g_dockGapThread = std::thread([wakeEvent] {
     AppendTextTrace(L"dock-gap-worker: begin");
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     WNDCLASSEXW wc{};
@@ -7291,7 +7468,8 @@ void StartDockGapAppBar() {
         DispatchMessageW(&msg);
       }
       const int target = g_dockGapTargetBottomPx.load();
-      if (!registered && target > 0 && GetTickCount64() - lastRegTry > 200) {
+      const ULONGLONG retryInterval = (regAttempts < 20) ? 25 : 100;
+      if (!registered && target > 0 && GetTickCount64() - lastRegTry >= retryInterval) {
         lastRegTry = GetTickCount64();
         ++regAttempts;
         SetLastError(0);
@@ -7322,32 +7500,69 @@ void StartDockGapAppBar() {
                    abd.rc.right, abd.rc.bottom);
         AppendTextTrace(line);
       }
-      if (appliedTarget > 0 && GetTickCount64() - lastAppliedTick > 80) {
+      if (utils::logging_enabled() && appliedTarget > 0 && GetTickCount64() - lastAppliedTick > 80) {
         const int measured = MeasureMaximizedVisibleBottomImpl(hwnd);
         if (measured > 0 && measured != lastLoggedBottom) {
           lastLoggedBottom = measured;
           TraceDockGap(measured, L"reserved");
         }
       }
-      Sleep(4);
+      if (g_dockGapStop.load()) break;
+      DWORD waitMs = 500;
+      if (!registered && target > 0) {
+        waitMs = 25;
+      } else if (utils::logging_enabled() && appliedTarget > 0 && lastLoggedBottom < 0) {
+        waitMs = 85;
+      }
+      if (wakeEvent) {
+        MsgWaitForMultipleObjects(1, &wakeEvent, FALSE, waitMs, QS_ALLINPUT);
+      } else {
+        Sleep(waitMs < 20 ? waitMs : 20);
+      }
     }
+    int64_t abmRemoveMs = 0;
     if (registered) {
+      const int64_t tRm0 = NowMs();
       const BOOL removed = SHAppBarMessage(ABM_REMOVE, &abd);
+      abmRemoveMs = NowMs() - tRm0;
       AppendTextTrace(removed ? L"dock-gap-worker: ABM_REMOVE ok native work area restored"
                               : L"dock-gap-worker: ABM_REMOVE failed");
     }
     g_dockGapAppliedBottomPx.store(0);
+    const int64_t tDest0 = NowMs();
     if (hwnd) DestroyWindow(hwnd);
+    const int64_t destroyMs = NowMs() - tDest0;
     g_gapOwnWindow = nullptr;
     if (atom) UnregisterClassW(kDockGapAppBarClass, wc.hInstance);
     if (SUCCEEDED(comHr)) CoUninitialize();
+    {
+      wchar_t line[160];
+      swprintf_s(line, L"abm-timing: remove=%lldms destroy=%lldms",
+                 static_cast<long long>(abmRemoveMs),
+                 static_cast<long long>(destroyMs));
+      AppendTextTrace(line);
+    }
     AppendTextTrace(L"dock-gap-worker: end");
   });
 }
 
-void StopDockGapAppBar() {
+void SignalDockGapAppBarStop() {
   g_dockGapStop = true;
+  if (HANDLE ev = g_dockGapWakeEvent.load(std::memory_order_acquire)) {
+    SetEvent(ev);
+  }
+}
+
+void JoinDockGapAppBar() {
+  SignalDockGapAppBarStop();
   if (g_dockGapThread.joinable()) g_dockGapThread.join();
+  if (HANDLE ev = g_dockGapWakeEvent.exchange(nullptr, std::memory_order_acq_rel)) {
+    CloseHandle(ev);
+  }
+}
+
+void StopDockGapAppBar() {
+  JoinDockGapAppBar();
 }
 
 // ---------------------------------------------------------------------------
@@ -7589,7 +7804,7 @@ InkExtent MeasureInkExtent(FrameworkElement const& container) {
 void RestoreTrayHostTranslation(TaskbarState& state) {
   if (auto host = state.translatedTrayHost.get()) {
     auto value = host.Translation();
-    if (value.x == state.appliedTrayTranslationX) {
+    if (std::abs(value.x - state.appliedTrayTranslationX) <= 0.5f) {
       value.x = state.nativeTrayTranslationX;
       value.y = state.nativeTrayTranslationY;
       value.z = state.nativeTrayTranslationZ;
@@ -7610,7 +7825,7 @@ bool ApplyTrayHostTranslation(TaskbarState& state, FrameworkElement const& host,
     if (auto previous = state.translatedTrayHost.get()) {
       try {
         auto previousValue = previous.Translation();
-        if (previousValue.x == state.appliedTrayTranslationX) {
+        if (std::abs(previousValue.x - state.appliedTrayTranslationX) <= 0.5f) {
           previousValue.x = state.nativeTrayTranslationX;
           previous.Translation(previousValue);
         }
@@ -7687,8 +7902,10 @@ bool ApplyTrayHostTranslation(TaskbarState& state, FrameworkElement const& host,
       value.x = desiredX;
       value.y = targetY;
       host.Translation(value);
+      state.appliedTrayTranslationX = desiredX;
+    } else {
+      state.appliedTrayTranslationX = static_cast<float>(value.x);
     }
-    state.appliedTrayTranslationX = desiredX;
     return true;
   } catch (winrt::hresult_error const& e) {
     wchar_t line[192];
@@ -7851,7 +8068,7 @@ void WriteUndoTestLateMarker(PCWSTR event, DWORD delayMs) {
   CloseHandle(file);
 }
 
-void RunUndoLogOnUiThread() {
+void RunUndoLogOnUiThreadImpl(bool alsoReleaseUiRefs) {
   g_undoUiTimedOut = false;
   if (OnUiThread() || !g_uiDispatcherQueue) {
     try {
@@ -7863,6 +8080,10 @@ void RunUndoLogOnUiThread() {
       AppendTextTrace(line);
     } catch (...) {
       AppendTextTrace(L"undo-log: inline replay exception no-throw");
+    }
+    if (alsoReleaseUiRefs) {
+      ReleaseUiOwnedReferencesOnUiThread();
+      AppendTextTrace(L"unload-clean: final UI reference barrier returned");
     }
     return;
   }
@@ -7877,7 +8098,7 @@ void RunUndoLogOnUiThread() {
     AppendTextTrace(L"undo-log: TEST-INJECT drop (callback intentionally not queued)");
     queued = true;
   } else {
-    queued = g_uiDispatcherQueue.TryEnqueue([sync, testDelay] {
+    queued = g_uiDispatcherQueue.TryEnqueue([sync, testDelay, alsoReleaseUiRefs] {
       if (testDelay) {
         WriteUndoTestLateMarker(L"callback-begin", testDelay);
         Sleep(testDelay);
@@ -7891,6 +8112,13 @@ void RunUndoLogOnUiThread() {
         AppendTextTrace(line);
       } catch (...) {
         AppendTextTrace(L"undo-log: queued replay exception no-throw");
+      }
+      if (alsoReleaseUiRefs) {
+        try {
+          ReleaseUiOwnedReferencesOnUiThread();
+        } catch (...) {
+          AppendTextTrace(L"unload-clean: final UI reference release exception no-throw");
+        }
       }
       if (testDelay) WriteUndoTestLateMarker(L"callback-finished", testDelay);
       sync->done.release();
@@ -7908,10 +8136,17 @@ void RunUndoLogOnUiThread() {
     } catch (...) {
       AppendTextTrace(L"undo-log: inline fallback exception no-throw");
     }
+    if (alsoReleaseUiRefs) {
+      ReleaseUiOwnedReferencesOnUiThread();
+      AppendTextTrace(L"unload-clean: final UI reference barrier returned");
+    }
     return;
   }
   if (sync->done.try_acquire_for(std::chrono::milliseconds(kUndoUiTimeoutMs))) {
     AppendTextTrace(L"undo-log: XAML task completed within 5000 ms");
+    if (alsoReleaseUiRefs) {
+      AppendTextTrace(L"unload-clean: final UI reference barrier returned");
+    }
     return;
   }
   g_undoUiTimedOut = true;
@@ -7938,6 +8173,14 @@ void RunUndoLogOnUiThread() {
     AppendTextTrace(L"undo-log: pin failed; waiting for callback to avoid unmapping live code");
     sync->done.acquire();
   }
+}
+
+void RunUndoLogOnUiThread() {
+  RunUndoLogOnUiThreadImpl(false);
+}
+
+void RunUndoLogAndReleaseOnUiThread() {
+  RunUndoLogOnUiThreadImpl(true);
 }
 void RunUndoLog() {
   {
@@ -8051,7 +8294,13 @@ void AppendTextTrace(PCWSTR text) {
                               wcsncmp(text, L"dock-gap:", 9) == 0 || wcsncmp(text, L"dock-gap-worker:", 16) == 0 ||
                               wcsncmp(text, L"unload:", 7) == 0 || wcsncmp(text, L"unload-clean:", 13) == 0 ||
                               wcsncmp(text, L"undo-log:", 9) == 0 || wcsncmp(text, L"undo-carrier:", 13) == 0 ||
-                              wcsncmp(text, L"uninit:", 7) == 0;
+                              wcsncmp(text, L"uninit:", 7) == 0 ||
+                              wcsncmp(text, L"init-timing:", 12) == 0 ||
+                              wcsncmp(text, L"unload-timing:", 14) == 0 ||
+                              wcsncmp(text, L"uninit-timing:", 14) == 0 ||
+                              wcsncmp(text, L"tbicon-timing:", 14) == 0 ||
+                              wcsncmp(text, L"abm-timing:", 11) == 0 ||
+                              wcsncmp(text, L"after-init-timing:", 18) == 0;
   if (needsWallClock) {
     wchar_t stamped[1024];
     swprintf_s(stamped, L"[wall=%lld] %s", static_cast<long long>(WallClockMs()), text);
@@ -8507,13 +8756,19 @@ HWND QueryReportedNotificationCenterHwnd();
 // enumerating top-level windows and resolving their process names, and asking UI Automation what a
 // window contains. The XAML thread only reads the atomics this publishes.
 std::atomic<bool> g_flyoutWorkerRunning{false};
+std::atomic<HANDLE> g_flyoutWorkerStopEvent{nullptr};
 std::atomic<HWND> g_classifiedNotificationCenter{nullptr};
 
 HWND FindNotificationCenterWindow();
 
-DWORD WINAPI FlyoutWorkerThread(LPVOID) {
+DWORD WINAPI FlyoutWorkerThread(LPVOID param) {
+  HANDLE stopEvent = static_cast<HANDLE>(param);
   while (g_flyoutWorkerRunning.load()) {
-    Sleep(500);
+    if (stopEvent) {
+      WaitForSingleObject(stopEvent, 500);
+    } else {
+      Sleep(500);
+    }
     if (!g_flyoutWorkerRunning.load()) break;
     // Only the pipe: one connect, one small exchange, on this thread. No window enumeration and no
     // UI Automation - those are what kept ShellExperienceHost's message loop busy and stopped its
@@ -8527,10 +8782,14 @@ DWORD WINAPI FlyoutWorkerThread(LPVOID) {
 }
 
 void StartFlyoutWorker() {
-  if (g_unloading || g_backgroundWorkersTerminal.load()) return;
+  if (!g_PartialMode || g_unloading || g_backgroundWorkersTerminal.load()) return;
   if (g_flyoutWorkerRunning.exchange(true)) return;
   if (g_flyoutWorkerThread.joinable()) g_flyoutWorkerThread.join();
-  g_flyoutWorkerThread = std::thread([] { FlyoutWorkerThread(nullptr); });
+  HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (HANDLE oldEv = g_flyoutWorkerStopEvent.exchange(stopEvent, std::memory_order_acq_rel)) {
+    CloseHandle(oldEv);
+  }
+  g_flyoutWorkerThread = std::thread([stopEvent] { FlyoutWorkerThread(stopEvent); });
 }
 
 void StartDockEdgePipeServer() {
@@ -8547,11 +8806,21 @@ void StartDockEdgePipeServer() {
   g_dockEdgePipeServerThread = std::thread([] { DockEdgePipeThread(nullptr); });
 }
 
-void StopFlyoutServicesForUnload() {
+void SignalFlyoutServicesStop() {
   g_flyoutWorkerRunning = false;
-  if (g_flyoutWorkerThread.joinable()) g_flyoutWorkerThread.join();
+  if (HANDLE ev = g_flyoutWorkerStopEvent.load(std::memory_order_acquire)) {
+    SetEvent(ev);
+  }
   g_pipeServerRunning = false;
   if (g_pipeServerStopEvent) SetEvent(g_pipeServerStopEvent);
+}
+
+void JoinFlyoutServicesForUnload() {
+  SignalFlyoutServicesStop();
+  if (g_flyoutWorkerThread.joinable()) g_flyoutWorkerThread.join();
+  if (HANDLE ev = g_flyoutWorkerStopEvent.exchange(nullptr, std::memory_order_acq_rel)) {
+    CloseHandle(ev);
+  }
   if (g_dockEdgePipeServerThread.joinable()) {
     g_dockEdgePipeServerThread.join();
   }
@@ -8560,6 +8829,10 @@ void StopFlyoutServicesForUnload() {
     g_pipeServerStopEvent = nullptr;
   }
   AppendTextTrace(L"unload-clean: flyout worker and pipe server joined");
+}
+
+void StopFlyoutServicesForUnload() {
+  JoinFlyoutServicesForUnload();
 }
 
 // The dock's right edge, resolved the same way everywhere: the value handed over by message,
@@ -8858,11 +9131,9 @@ coro::Task applyLoop() {
 }
 
 std::atomic<bool> g_resetFlagThreadStop{false};
+std::atomic<HANDLE> g_resetFlagStopEvent{nullptr};
 std::thread g_resetFlagThread;
-void ResetFlagAfterDelay() {
-  for (int i = 0; i < 28 && !g_resetFlagThreadStop.load(); ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  }
+void ResetFlagAfterDelay(HANDLE stopEvent) {
   // The flag has to clear, unconditionally: while it stays set every later request
   // is dropped, and the dock stops re-laying out altogether. The old version only
   // cleared it when `now - set_time >= 1400` held, which a sleep(1400) that actually
@@ -8870,17 +9141,36 @@ void ResetFlagAfterDelay() {
   // at whatever it was, and new taskbar buttons no longer widened the dock.
   while (!g_resetFlagThreadStop.load()) {
     if (!g_scheduled_low_priority_update) return;
-    if (NowMs() - g_update_flag_set_time_ms.load() >= 1400) {
+    const int64_t elapsed = NowMs() - g_update_flag_set_time_ms.load();
+    if (elapsed >= 1400) {
       g_scheduled_low_priority_update = false;
       return;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const DWORD waitMs = static_cast<DWORD>(1400 - elapsed);
+    if (stopEvent) {
+      WaitForSingleObject(stopEvent, waitMs);
+    } else {
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds(waitMs < 50 ? waitMs : 50));
+    }
   }
 }
-void StopResetFlagThread() {
+void SignalResetFlagThreadStop() {
   g_resetFlagThreadStop = true;
+  if (HANDLE ev = g_resetFlagStopEvent.load(std::memory_order_acquire)) {
+    SetEvent(ev);
+  }
+}
+void JoinResetFlagThread() {
+  SignalResetFlagThreadStop();
   if (g_resetFlagThread.joinable()) g_resetFlagThread.join();
+  if (HANDLE ev = g_resetFlagStopEvent.exchange(nullptr, std::memory_order_acq_rel)) {
+    CloseHandle(ev);
+  }
   g_scheduled_low_priority_update = false;
+}
+void StopResetFlagThread() {
+  JoinResetFlagThread();
 }
 void ApplySettingsFromTaskbarThreadIfRequired() {
   if (g_unloading || g_backgroundWorkersTerminal.load()) return;
@@ -8891,9 +9181,11 @@ void ApplySettingsFromTaskbarThreadIfRequired() {
     if (!g_scheduled_low_priority_update) {
       g_scheduled_low_priority_update = true;
       g_update_flag_set_time_ms = NowMs();
-      if (g_resetFlagThread.joinable()) g_resetFlagThread.join();
+      JoinResetFlagThread();
       g_resetFlagThreadStop = false;
-      g_resetFlagThread = std::thread(ResetFlagAfterDelay);
+      HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      g_resetFlagStopEvent.store(stopEvent, std::memory_order_release);
+      g_resetFlagThread = std::thread([stopEvent] { ResetFlagAfterDelay(stopEvent); });
       ApplySettingsDebounced(-1);
     }
     return;
@@ -13113,6 +13405,28 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
   }
   EmitVAlignGate();
   g_applyStyleSuccessCount++;
+  if (!g_initTimingLogged.exchange(true)) {
+    const int64_t firstStyledMs = NowMs();
+    const int64_t initStart = g_initStartMs.load();
+    const int64_t preloadMs = g_initPreloadMs.load();
+    const int64_t hooksMs = g_initHooksDoneMs.load();
+    const int64_t afterStart = g_afterInitStartMs.load();
+    const int64_t tbIconMs = g_afterInitTbIconMs.load();
+    const int64_t startBtnMs = g_afterInitStartBtnMs.load();
+    wchar_t timing[320];
+    swprintf_s(
+        timing,
+        L"init-timing: total=%lldms preload=%lldms hooks=%lldms after_gap=%lldms "
+        L"tbicon=%lldms startbtn=%lldms first_style=%lldms",
+        static_cast<long long>(initStart > 0 ? firstStyledMs - initStart : 0),
+        static_cast<long long>(preloadMs),
+        static_cast<long long>(hooksMs),
+        static_cast<long long>(afterStart > 0 && initStart > 0 ? afterStart - initStart - preloadMs - hooksMs : 0),
+        static_cast<long long>(tbIconMs),
+        static_cast<long long>(startBtnMs),
+        static_cast<long long>(afterStart > 0 ? firstStyledMs - afterStart : 0));
+    AppendTextTrace(timing);
+  }
   return true;
 }
 void ApplySettings(HWND hTaskbarWnd) {
@@ -13126,8 +13440,10 @@ void ApplySettings(HWND hTaskbarWnd) {
 // geometry. The watcher only exists to notice the file - the apply itself still runs on the taskbar
 // thread through the normal path.
 std::atomic<bool> g_startupRetryStop{false};
+std::atomic<HANDLE> g_startupRetryStopEvent{nullptr};
 std::thread g_startupRetryThread;
 std::atomic<bool> g_forceApplyWatcherStop{false};
+std::atomic<HANDLE> g_forceApplyStopEvent{nullptr};
 std::thread g_forceApplyWatcher;
 
 bool ForceApplyMarkerExists() {
@@ -13136,10 +13452,23 @@ bool ForceApplyMarkerExists() {
 }
 
 void StartForceApplyWatcher() {
+  if (g_PartialMode || g_unloading || g_backgroundWorkersTerminal.load() ||
+      g_forceApplyWatcher.joinable()) {
+    return;
+  }
   g_forceApplyWatcherStop = false;
-  g_forceApplyWatcher = std::thread([] {
+  HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (HANDLE oldEv = g_forceApplyStopEvent.exchange(stopEvent, std::memory_order_acq_rel)) {
+    CloseHandle(oldEv);
+  }
+  g_forceApplyWatcher = std::thread([stopEvent] {
     while (!g_forceApplyWatcherStop.load()) {
-      Sleep(20);
+      if (stopEvent) {
+        WaitForSingleObject(stopEvent, 50);
+      } else {
+        Sleep(20);
+      }
+      if (g_forceApplyWatcherStop.load()) break;
       if (!ForceApplyMarkerExists()) continue;
       DeleteFileW(TempPathFor(L"windock-force-apply").c_str());
       g_forceApplyOnce = true;
@@ -13151,10 +13480,41 @@ void StartForceApplyWatcher() {
   });
 }
 
-void StopForceApplyWatcher() {
+void SignalForceApplyWatcherStop() {
   g_forceApplyWatcherStop = true;
+  if (HANDLE ev = g_forceApplyStopEvent.load(std::memory_order_acquire)) {
+    SetEvent(ev);
+  }
+}
+
+void JoinForceApplyWatcher() {
+  SignalForceApplyWatcherStop();
   if (g_forceApplyWatcher.joinable()) {
     g_forceApplyWatcher.join();
+  }
+  if (HANDLE ev = g_forceApplyStopEvent.exchange(nullptr, std::memory_order_acq_rel)) {
+    CloseHandle(ev);
+  }
+}
+
+void StopForceApplyWatcher() {
+  JoinForceApplyWatcher();
+}
+
+void SignalStartupRetryStop() {
+  g_startupRetryStop = true;
+  if (HANDLE ev = g_startupRetryStopEvent.load(std::memory_order_acquire)) {
+    SetEvent(ev);
+  }
+}
+
+void JoinStartupRetry() {
+  SignalStartupRetryStop();
+  if (g_startupRetryThread.joinable()) {
+    g_startupRetryThread.join();
+  }
+  if (HANDLE ev = g_startupRetryStopEvent.exchange(nullptr, std::memory_order_acq_rel)) {
+    CloseHandle(ev);
   }
 }
 void RefreshSettings() {
@@ -13219,14 +13579,18 @@ void Wh_ModSettingsChanged() {
   // A settings change must take effect on its own. ApplyStyle skips work when the model looks
   // unchanged and the visuals already hold, and those caches survive a toggle - so the taskbar used
   // to keep its old layout until something else (opening a window, hovering the tray) forced a
-  // re-apply. Invalidate every cache the gate consults, then apply immediately.
+  // re-apply. Invalidate every cache the gate consults; Wh_ModSettingsChangedStartButtonPosition()
+  // above already dispatches ApplySettingsStartButtonPosition(hTaskbarWnd) on the taskbar thread.
   g_invalidateDimensions = true;
   g_forceApplyOnce = true;
-  ApplySettingsFromTaskbarThread();
   g_controlCenterRestorePending = !Wh_GetIntSetting(L"MoveFlyoutControlCenter");
   g_notificationCenterRestorePending = !Wh_GetIntSetting(L"MoveFlyoutNotificationCenter");
-  SyncControlCenterWindowPosition(g_controlCenterRestorePending);
-  SyncNotificationCenterWindowPosition(g_notificationCenterRestorePending);
+  if (g_controlCenterWnd || g_controlCenterRestorePending) {
+    SyncControlCenterWindowPosition(g_controlCenterRestorePending);
+  }
+  if (g_notificationCenterWnd || g_notificationCenterRestorePending) {
+    SyncNotificationCenterWindowPosition(g_notificationCenterRestorePending);
+  }
 }
 bool IsExplorer() {
   wchar_t processPath[MAX_PATH];
@@ -13720,6 +14084,9 @@ HWND FindNotificationCenterWindow() {
   return foundWindow;
 }
 HWND FindControlCenterWindow() {
+  if (OnUiThread()) {
+    return nullptr;
+  }
   HWND foundWindow = nullptr;
   EnumWindows(
       [](HWND hwnd, LPARAM lParam) -> BOOL {
@@ -13776,7 +14143,14 @@ bool SyncNotificationCenterWindowPosition(bool restoreOriginal) {
   }
 
   HWND hWnd = g_notificationCenterWnd;
-  if (!hWnd || !IsWindow(hWnd)) {
+  if (restoreOriginal) {
+    if (!hWnd || !IsWindow(hWnd)) {
+      g_notificationCenterWnd = nullptr;
+      g_notificationCenterOriginalX = -1;
+      g_notificationCenterRestorePending = false;
+      return false;
+    }
+  } else if (!hWnd || !IsWindow(hWnd)) {
     hWnd = FindNotificationCenterWindow();
   }
   if (!hWnd) {
@@ -13894,7 +14268,14 @@ bool SyncControlCenterWindowPosition(bool restoreOriginal) {
   }
 
   HWND hWnd = g_controlCenterWnd;
-  if (!hWnd || !IsWindow(hWnd)) {
+  if (restoreOriginal) {
+    if (!hWnd || g_controlCenterOriginalX < 0 || !IsWindow(hWnd)) {
+      g_controlCenterWnd = nullptr;
+      g_controlCenterOriginalX = -1;
+      g_controlCenterRestorePending = false;
+      return false;
+    }
+  } else if (!hWnd || !IsWindow(hWnd)) {
     hWnd = FindControlCenterWindow();
   }
   if (!hWnd) {
@@ -14256,6 +14637,10 @@ void PreloadModulesInParallel() {
   std::vector<std::thread> workers;
   workers.reserve(ARRAYSIZE(kModules));
   for (size_t i = 0; i < ARRAYSIZE(kModules); i++) {
+    if (HMODULE loaded = GetModuleHandleW(kModules[i].name)) {
+      g_preloadedModules[i] = loaded;
+      continue;
+    }
     try {
       workers.emplace_back([i]() {
         HMODULE module =
@@ -14283,11 +14668,19 @@ void PreloadModulesInParallel() {
       preloaded++;
     }
   }
+  const int elapsed = static_cast<int>(NowMs() - start);
+  g_initPreloadMs = elapsed;
   Wh_Log(L"Preloaded %d/%d modules in %d ms", preloaded,
-         static_cast<int>(ARRAYSIZE(kModules)),
-         static_cast<int>(NowMs() - start));
+         static_cast<int>(ARRAYSIZE(kModules)), elapsed);
 }
 BOOL Wh_ModInit() {
+  g_initStartMs = NowMs();
+  g_initPreloadMs = 0;
+  g_initHooksDoneMs = 0;
+  g_afterInitStartMs = 0;
+  g_afterInitTbIconMs = 0;
+  g_afterInitStartBtnMs = 0;
+  g_initTimingLogged = false;
   Wh_Log(L"======================================================");
   // Only explorer.exe loads all three modules below; the partial mode used for
   // ShellExperienceHost.exe needs dwmapi.dll only, so parallelising there would
@@ -14337,6 +14730,7 @@ BOOL Wh_ModInit() {
     return true;
   }
   g_unloading = false;
+  const int64_t hooksStart = NowMs();
   if (!Wh_ModInitTBIconSize()) {
     Wh_Log(L"Wh_ModInitTBIconSize failed");
     return FALSE;
@@ -14345,6 +14739,7 @@ BOOL Wh_ModInit() {
     Wh_Log(L"Wh_ModInitStartButtonPosition failed");
     return FALSE;
   }
+  g_initHooksDoneMs = NowMs() - hooksStart;
   return TRUE;
 }
 void StopDetachUiTimer(winrt::Windows::System::DispatcherQueueTimer& timer,
@@ -14421,7 +14816,7 @@ void RestoreTrayHostTranslationXOnUiThread() {
         continue;
       }
       const auto current = host.Translation();
-      if (current.x != state.appliedTrayTranslationX) {
+      if (std::abs(current.x - state.appliedTrayTranslationX) > 0.5f) {
         wchar_t line[256];
         swprintf_s(line,
                    L"unload-clean: tray.host TranslationX restore outcome=skip reason=not-self-applied "
@@ -14431,11 +14826,14 @@ void RestoreTrayHostTranslationXOnUiThread() {
         continue;
       }
       auto restored = current;
-      // Only self-applied X is ours. Y/Z remain the live carrier values (native on this machine).
+      // Restore self-applied X and Y to the captured native host Translation; keep Z unchanged.
       restored.x = state.nativeTrayTranslationX;
+      restored.y = state.nativeTrayTranslationY;
       host.Translation(restored);
       const auto verified = host.Translation();
-      if (verified.x == restored.x && verified.y == current.y && verified.z == current.z) {
+      if (std::abs(verified.x - restored.x) <= 0.01f &&
+          std::abs(verified.y - restored.y) <= 0.01f &&
+          std::abs(verified.z - restored.z) <= 0.01f) {
         wchar_t line[300];
         swprintf_s(line,
                    L"unload-clean: tray.host TranslationX restore outcome=OK wrote=(%.2f,%.2f,%.2f) "
@@ -14479,32 +14877,52 @@ void ReleaseUiOwnedReferencesOnUiThread() {
   AppendTextTrace(L"unload-clean: UI-owned WinRT references released");
 }
 
-void StopBackgroundWorkersForUnload() {
+void SignalNonAppBarWorkersStop() {
   g_backgroundWorkersTerminal = true;
+  SignalForceApplyWatcherStop();
+  SignalStartupRetryStop();
+  SignalResetFlagThreadStop();
+  SignalFlyoutServicesStop();
+  SignalTaskbarViewRetryStop();
+}
+
+void JoinNonAppBarWorkers() {
+  JoinForceApplyWatcher();
+  JoinStartupRetry();
+  JoinResetFlagThread();
+  JoinFlyoutServicesForUnload();
+  JoinTaskbarViewRetryThread();
+}
+
+void SignalAllBackgroundWorkersStop() {
+  SignalNonAppBarWorkersStop();
+  SignalDockGapAppBarStop();
+}
+
+void JoinAllBackgroundWorkers() {
+  JoinNonAppBarWorkers();
+  JoinDockGapAppBar();
+  AppendTextTrace(L"unload-clean: background workers stopped and joined");
+}
+
+void StopBackgroundWorkersForUnload() {
+  SignalAllBackgroundWorkersStop();
   // Drain any ApplyStyle/hook already executing on the XAML thread before joining its producers,
   // so none can pass a stale start guard and respawn a worker after our join.
   if (!g_PartialMode && g_uiTaskbarHwnd && IsWindow(g_uiTaskbarHwnd)) {
     RunFromWindowThread(g_uiTaskbarHwnd, [](void*) {}, nullptr);
     AppendTextTrace(L"unload-clean: in-flight XAML work drained before joins");
   }
-  StopForceApplyWatcher();
-  g_startupRetryStop = true;
-  if (g_startupRetryThread.joinable()) g_startupRetryThread.join();
-  StopResetFlagThread();
-  StopFlyoutServicesForUnload();
-  StopDockGapAppBar();
-  AppendTextTrace(L"unload-clean: background workers stopped and joined");
+  JoinAllBackgroundWorkers();
 }
 
 void Wh_ModAfterInit() {
-  StartForceApplyWatcher();
-  StartDockGapAppBar();
-  if constexpr (kEnableFlyoutAlignment) {
-    // Every process needs this: the one that owns a flyout positions it, and it needs the dock
-    // edge. The worker fetches it over the pipe so the hook never does I/O on its own thread.
-    StartFlyoutWorker();
-  }
+  g_afterInitStartMs = NowMs();
   if (g_PartialMode) {
+    if constexpr (kEnableFlyoutAlignment) {
+      // Only flyout host processes need the client pull worker; explorer is the server.
+      StartFlyoutWorker();
+    }
     LoadSettingsStartButtonPosition();
     g_lastRecordedStartMenuWidth = Wh_GetIntValue(L"lastRecordedStartMenuWidth", g_lastRecordedStartMenuWidth);
     if (Wh_GetIntSetting(L"MoveFlyoutControlCenter")) {
@@ -14515,40 +14933,72 @@ void Wh_ModAfterInit() {
     }
     return;
   }
+  ResetGlobalVars();
+  UpdateGlobalSettings();
+  RefreshCachedFlyoutSettings();
+  g_invalidateDimensions = true;
+  g_forceApplyOnce = true;
+  StartForceApplyWatcher();
+  if constexpr (kEnableFlyoutAlignment) {
+    StartDockEdgePipeServer();
+  }
+  const int64_t tTbStart = NowMs();
   Wh_ModAfterInitTBIconSize();
+  g_afterInitTbIconMs = NowMs() - tTbStart;
+  const int64_t tSbStart = NowMs();
   Wh_ModAfterInitStartButtonPosition();
-  Wh_ModSettingsChanged();
-  ApplySettingsDebounced(300);
+  g_afterInitStartBtnMs = NowMs() - tSbStart;
+  // Start DockGapAppBar after TBIconSize/StartButton init so ABM_NEW never contends
+  // with ApplySettingsTBIconSize on Shell_TrayWnd.
+  StartDockGapAppBar();
+  {
+    wchar_t line[192];
+    swprintf_s(line, L"after-init-timing: tbicon=%lldms startbtn=%lldms total_after=%lldms",
+               static_cast<long long>(g_afterInitTbIconMs.load()),
+               static_cast<long long>(g_afterInitStartBtnMs.load()),
+               static_cast<long long>(NowMs() - g_afterInitStartMs.load()));
+    AppendTextTrace(line);
+  }
   // Wh_ModAfterInit runs before the taskbar window exists when explorer was just
-  // started, so the debounced apply above is dropped with "could not find
-  // hTaskbarWnd" and the dock never gets styled. Retry until an apply succeeds.
-  g_startupRetryStop = false;
-  if (g_startupRetryThread.joinable()) g_startupRetryThread.join();
-  g_startupRetryThread = std::thread([] {
-    for (int attempt = 0; attempt < 30 && !g_startupRetryStop.load() && !g_unloading; ++attempt) {
-      if (g_applyStyleSuccessCount.load() > 0) {
-        return;
+  // started, so the initial apply above can miss Shell_TrayWnd. Retry quickly until
+  // an apply succeeds, using an event-driven stop handle for instant unload.
+  if (g_applyStyleSuccessCount.load() == 0) {
+    JoinStartupRetry();
+    g_startupRetryStop = false;
+    HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_startupRetryStopEvent.store(stopEvent, std::memory_order_release);
+    g_startupRetryThread = std::thread([stopEvent] {
+      for (int attempt = 0; attempt < 60 && !g_startupRetryStop.load() && !g_unloading; ++attempt) {
+        if (g_applyStyleSuccessCount.load() > 0) {
+          return;
+        }
+        const DWORD delayMs = (attempt < 10) ? 25 : 100;
+        if (stopEvent) {
+          WaitForSingleObject(stopEvent, delayMs);
+        } else {
+          std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+        }
+        if (g_startupRetryStop.load() || g_unloading) return;
+        HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
+        if (!hTaskbarWnd) {
+          continue;
+        }
+        ApplySettings(hTaskbarWnd);
       }
-      for (int i = 0; i < 20 && !g_startupRetryStop.load(); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-      }
-      if (g_startupRetryStop.load() || g_unloading) return;
-      HWND hTaskbarWnd = FindCurrentProcessTaskbarWnd();
-      if (!hTaskbarWnd) {
-        continue;
-      }
-      ApplySettings(hTaskbarWnd);
-    }
-  });
+    });
+  }
 }
 void Wh_ModBeforeUninit() {
+  const int64_t tBegin = NowMs();
   AppendTextTrace(L"unload: begin");
-  // Stop every background producer before touching XAML. These joins are prompt: the watcher and
-  // reset helper sleep in short slices, the startup retry polls a stop flag, and the named-pipe
-  // accept is cancelled on its owning thread.
-  StopBackgroundWorkersForUnload();
+  g_unloading = true;
+  for (auto& entry : g_taskbarStates) entry.second.rigActive = false;
+  // Stop non-AppBar workers first so they exit concurrently while UI cleanup runs,
+  // keeping DockGapAppBar's ABM_REMOVE off Shell_TrayWnd until native height is restored.
+  SignalNonAppBarWorkersStop();
   if (g_PartialMode) {
     AppendTextTrace(L"unload: partial mode");
+    JoinFlyoutServicesForUnload();
     try {
       SyncControlCenterWindowPosition(true);
       SyncNotificationCenterWindowPosition(true);
@@ -14562,21 +15012,29 @@ void Wh_ModBeforeUninit() {
     } catch (...) {
       AppendTextTrace(L"unload-clean: partial timer cleanup threw");
     }
+    wchar_t timing[160];
+    swprintf_s(timing, L"unload-timing: partial total=%lldms",
+               static_cast<long long>(NowMs() - tBegin));
+    AppendTextTrace(timing);
     AppendTextTrace(L"unload: partial mode done");
     return;
   }
-  g_unloading = true;
-  for (auto& entry : g_taskbarStates) entry.second.rigActive = false;
-  // Detach every XAML delegate synchronously on the XAML thread. RunFromWindowThread uses
-  // SendMessage, so this call returns only after the UI thread has finished the cleanup proc.
+  // Detach every XAML delegate synchronously on the XAML thread (uncontested).
+  // RunFromWindowThread uses SendMessage, so this also drains in-flight UI work before joins.
   HWND uiWindow = g_uiTaskbarHwnd;
   bool cleanedOnUi = false;
-  if (uiWindow) {
+  const int64_t tUiCleanStart = NowMs();
+  if (uiWindow && IsWindow(uiWindow)) {
     cleanedOnUi = RunFromWindowThread(
         uiWindow, [](void*) { CleanupXamlBindingsOnUiThread(); }, nullptr);
   }
+  const int64_t uiCleanMs = NowMs() - tUiCleanStart;
   AppendTextTrace(cleanedOnUi ? L"unload-clean: synchronous XAML cleanup returned"
                               : L"unload-clean: no live XAML window; delegate cleanup skipped");
+  const int64_t tJoinStart = NowMs();
+  JoinNonAppBarWorkers();
+  const int64_t joinFastMs = NowMs() - tJoinStart;
+  const int64_t tRestoreStart = NowMs();
   try {
     Wh_ModBeforeUninitTBIconSize();
     Wh_ModBeforeUninitStartButtonPosition();
@@ -14585,23 +15043,34 @@ void Wh_ModBeforeUninit() {
   } catch (...) {
     AppendTextTrace(L"unload: restore pass threw");
   }
-  // During unload the shell is tearing its tree down: do not run RefreshSettings/full
-  // ApplySettings defaults here (it rebuilds XAML and can wake follow/animation paths). Captured
-  // undo entries are restored on the XAML thread in reverse order.
-  RunUndoLogOnUiThread();
+  const int64_t restoreMs = NowMs() - tRestoreStart;
+  // Single UI barrier: replay captured undo entries in reverse order and release UI-owned refs.
+  const int64_t tUndoStart = NowMs();
+  RunUndoLogAndReleaseOnUiThread();
+  const int64_t undoMs = NowMs() - tUndoStart;
   if (g_undoUiTimedOut.load()) {
     AppendTextTrace(L"unload-clean: final UI reference release skipped reason=undo-timeout-module-pinned");
-  } else if (uiWindow && IsWindow(uiWindow)) {
-    const bool released = RunFromWindowThread(
-        uiWindow, [](void*) { ReleaseUiOwnedReferencesOnUiThread(); }, nullptr);
-    AppendTextTrace(released ? L"unload-clean: final UI reference barrier returned"
-                             : L"unload-clean: final UI reference release failed");
-  } else {
-    AppendTextTrace(L"unload-clean: no live XAML window for final reference release");
+  }
+  const int64_t tAbmStart = NowMs();
+  JoinDockGapAppBar();
+  const int64_t abmJoinMs = NowMs() - tAbmStart;
+  AppendTextTrace(L"unload-clean: background workers stopped and joined");
+  {
+    wchar_t timing[256];
+    swprintf_s(timing,
+               L"unload-timing: total=%lldms ui_clean=%lldms join_fast=%lldms restore=%lldms undo_rel=%lldms abm_join=%lldms",
+               static_cast<long long>(NowMs() - tBegin),
+               static_cast<long long>(uiCleanMs),
+               static_cast<long long>(joinFastMs),
+               static_cast<long long>(restoreMs),
+               static_cast<long long>(undoMs),
+               static_cast<long long>(abmJoinMs));
+    AppendTextTrace(timing);
   }
   AppendTextTrace(L"unload: done");
 }
 void Wh_ModUninit() {
+  const int64_t tBegin = NowMs();
   AppendTextTrace(L"uninit: begin");
   if (g_undoUiTimedOut.load()) {
     AppendTextTrace(L"uninit: timeout failure path leaves pinned module and logger intact; no XAML teardown");
@@ -14638,6 +15107,12 @@ void Wh_ModUninit() {
     }
     g_flyoutSubclassedWnd = nullptr;
     AppendTextTrace(L"unload-clean: flyout subclass removed");
+  }
+  {
+    wchar_t timing[160];
+    swprintf_s(timing, L"uninit-timing: total=%lldms",
+               static_cast<long long>(NowMs() - tBegin));
+    AppendTextTrace(timing);
   }
   AppendTextTrace(L"unload-clean: common teardown reached logger shutdown");
   utils::log_shutdown();
