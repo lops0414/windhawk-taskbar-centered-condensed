@@ -11,7 +11,7 @@
 // @include         ShellHost.exe
 // @include         ShellExperienceHost.exe
 // @architecture    x86-64
-// @compilerOptions -ldwmapi -lole32 -loleaut32 -lruntimeobject -lshcore -lcomctl32 -lversion -ladvapi32 -luiautomationcore -lshell32 -Wl,--export-all-symbols
+// @compilerOptions -ldwmapi -lole32 -loleaut32 -lruntimeobject -lshcore -lcomctl32 -lversion -ladvapi32 -luiautomationcore -lshell32 -lgdi32 -Wl,--export-all-symbols
 // ==/WindhawkMod==
 // This mod is based on code released under the GNU General Public License v3.0.
 // For bug reports and feedback:
@@ -416,10 +416,14 @@ struct TaskbarState {
   double rigFromClusterWidth{0.0}, rigToClusterWidth{0.0};
   double rigFromClusterGap{0.0}, rigToClusterGap{0.0};
   double rigFromTrayWidth{0.0}, rigToTrayWidth{0.0};
+  bool rigToWidgetLeftmost{false};
+  bool rigToWidgetPresent{false};
   // Newest model that arrived while a segment runs (merge: applied after the segment lands).
   bool rigPending{false};
   double rigPendLeft{0.0}, rigPendWidth{0.0}, rigPendPadding{0.0}, rigPendWidgetWidth{0.0};
   double rigPendWidgetGap{0.0}, rigPendClusterWidth{0.0}, rigPendClusterGap{0.0}, rigPendTrayWidth{0.0};
+  bool rigPendWidgetLeftmost{false};
+  bool rigPendWidgetPresent{false};
   // Hover guard counters: applies that hit a running segment (hold, never restart) and applies that
   // were inside the dead zone (<1 dip) and wrote nothing.
   int rigHoldApplies{0};
@@ -453,6 +457,12 @@ struct TaskbarState {
   winrt::Windows::UI::Composition::ShapeVisual pillShapeVisual{nullptr};
   float pillCornerRadius{-1.0f};
   float pillBorderThickness{-1.0f};
+  // Taskbar hit-test window region matching the drawn pill (cleared on full-width/overflow/unload).
+  HWND hitRgnHwnd{nullptr};
+  bool hitRgnApplied{false};
+  RECT hitRgnRect{};
+  int hitRgnDiam{0};
+  double pillLocalTopDip{0.0};
   // Layout trace diagnostic (only while %TEMP%\windock-layout-trace exists).
   double traceClusterTailLayoutRight{0.0};
   double traceClusterTailPaintRight{0.0};
@@ -4401,12 +4411,10 @@ extern bool g_taskbarClusterDeltaValid;
 
 void UpdatePinnedSystemButtonMargin(FrameworkElement element) {
     SystemButton self = IdentifySystemButton(element);
-    // With WidgetLeftmost the dock is sized from the measured cluster, so collapsing a
-    // pinned button feeds back into the measurement: collapse -> 44 px narrower -> the
-    // dock shrinks -> the crowding test sees room again -> expand -> 44 px wider -> and
-    // the loop restarts. The trace caught the cluster alternating 353/309 because of it.
-    // The dock has room by construction in this mode, so the automatic collapse is off.
-    if (g_settings.userDefinedWidgetLeftmost) {
+    // The dock is sized from the measured cluster in both WidgetLeftmost=1 and
+    // WidgetLeftmost=0 modes, never pinning Start at x=0. Collapsing a pinned
+    // button feeds back into the measurement and causes an oscillation loop.
+    if (!g_unloading) {
         return;
     }
     if (g_unloading || !IsPinnedClusterButton(self)) {
@@ -5157,15 +5165,9 @@ using TaskbarFrame_get_Alignment_t = HRESULT(WINAPI*)(void* pThis,
 TaskbarFrame_get_Alignment_t TaskbarFrame_get_Alignment_Original;
 HRESULT WINAPI TaskbarFrame_get_Alignment_Hook(void* pThis, int* alignment) {
     HRESULT hr = TaskbarFrame_get_Alignment_Original(pThis, alignment);
-    // Only when the start button really is pinned to the left. With WidgetLeftmost the
-    // button sits in the middle of the dock, so reporting left alignment made the
-    // start button's context menu open at the screen's left edge instead of over the
-    // button; the shell's own alignment places it correctly.
-    if (SUCCEEDED(hr) && !g_unloading && g_inShowStartButtonContextMenu &&
-        !g_settings.userDefinedWidgetLeftmost) {
-        *alignment = 0;  // TaskbarAlignment::Left
-    }
-
+    // Start button always lives inside the centered dock pill in both
+    // WidgetLeftmost=1 and WidgetLeftmost=0 modes, so the shell's own alignment
+    // places the Start context menu over the button.
     return hr;
 }
 using AugmentedEntryPointButton_UpdateButtonPadding_t =
@@ -10041,7 +10043,50 @@ void AppendLayoutTraceRow(double clusterTailLayoutRight, double clusterTailPaint
 // start the next segment where this one currently is).
 struct RigSample {
   double left, width, padding, widgetWidth, widgetGap, clusterWidth, clusterGap, trayWidth;
+  bool widgetLeftmost{false};
+  bool widgetPresent{false};
 };
+
+struct RigSections {
+  double widgetLeft, widgetRight;
+  double clusterLeft, clusterRight;
+  double trayLeft, trayRight;
+  double gap1, gap2;
+};
+
+RigSections ComputeRigSections(RigSample const& r) {
+  RigSections s{};
+  if (r.widgetPresent && r.widgetLeftmost) {
+    s.widgetLeft = r.left + r.padding;
+    s.widgetRight = s.widgetLeft + r.widgetWidth;
+    s.clusterLeft = s.widgetRight + r.widgetGap;
+    s.clusterRight = s.clusterLeft + r.clusterWidth;
+    s.trayLeft = s.clusterRight + r.clusterGap;
+    s.trayRight = s.trayLeft + r.trayWidth;
+    s.gap1 = s.clusterLeft - s.widgetRight;
+    s.gap2 = s.trayLeft - s.clusterRight;
+  } else if (r.widgetPresent) {
+    s.clusterLeft = r.left + r.padding;
+    s.clusterRight = s.clusterLeft + r.clusterWidth;
+    s.widgetLeft = s.clusterRight + r.widgetGap;
+    s.widgetRight = s.widgetLeft + r.widgetWidth;
+    s.trayLeft = s.widgetRight + r.clusterGap;
+    s.trayRight = s.trayLeft + r.trayWidth;
+    s.gap1 = s.widgetLeft - s.clusterRight;
+    s.gap2 = s.trayLeft - s.widgetRight;
+  } else {
+    s.widgetLeft = r.left + r.padding;
+    s.widgetRight = s.widgetLeft;
+    s.clusterLeft = r.left + r.padding;
+    s.clusterRight = s.clusterLeft + r.clusterWidth;
+    s.trayLeft = s.clusterRight + r.clusterGap;
+    s.trayRight = s.trayLeft + r.trayWidth;
+    s.gap1 = 0.0;
+    s.gap2 = s.trayLeft - s.clusterRight;
+  }
+  return s;
+}
+
 RigSample EvalRig(TaskbarState const& state, int64_t nowMs) {
   const double p = state.rigStartPending
       ? 0.0
@@ -10061,6 +10106,8 @@ RigSample EvalRig(TaskbarState const& state, int64_t nowMs) {
   out.clusterWidth = lerp(state.rigFromClusterWidth, state.rigToClusterWidth);
   out.clusterGap = lerp(state.rigFromClusterGap, state.rigToClusterGap);
   out.trayWidth = lerp(state.rigFromTrayWidth, state.rigToTrayWidth);
+  out.widgetLeftmost = state.rigToWidgetLeftmost;
+  out.widgetPresent = state.rigToWidgetPresent;
   return out;
 }
 
@@ -10186,6 +10233,122 @@ void ScheduleImmediateLayoutApply(std::wstring const& monitorName) {
   }
 }
 
+HWND FindTaskbarWndForMonitor(std::wstring const& monitorName) {
+  HWND primary = FindCurrentProcessTaskbarWnd();
+  auto matchesMonitor = [&](HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    if (monitorName.empty()) return true;
+    HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, &mi)) return false;
+    return _wcsicmp(mi.szDevice, monitorName.c_str()) == 0;
+  };
+  if (matchesMonitor(primary)) return primary;
+  const DWORD myPid = GetCurrentProcessId();
+  HWND secondary = nullptr;
+  int secondaryCount = 0;
+  while ((secondary = FindWindowExW(nullptr, secondary, L"Shell_SecondaryTrayWnd", nullptr)) !=
+         nullptr) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(secondary, &pid);
+    if (pid != myPid) continue;
+    ++secondaryCount;
+    if (matchesMonitor(secondary)) return secondary;
+  }
+  // On single-monitor setups fall back to the primary taskbar even if device string differed.
+  if (secondaryCount == 0 && primary && IsWindow(primary)) return primary;
+  return nullptr;
+}
+
+void RestoreTaskbarHitRegion(HWND hWnd, TaskbarState* state) {
+  if (hWnd && IsWindow(hWnd)) {
+    SetWindowRgn(hWnd, nullptr, TRUE);
+    if (g_layoutTraceEnabled && !g_unloading) {
+      wchar_t row[160];
+      swprintf_s(row, L"hit-rgn: cleared hwnd=0x%p", static_cast<void*>(hWnd));
+      AppendTextTrace(row);
+    }
+  }
+  if (state) {
+    state->hitRgnApplied = false;
+    state->hitRgnRect = {};
+    state->hitRgnDiam = 0;
+  }
+}
+
+void UpdateTaskbarHitRegion(TaskbarState& state, double pillLeftDip, double pillWidthDip,
+                            bool fullWidthOrOverflow) {
+  HWND hWnd = state.hitRgnHwnd;
+  if (!hWnd || !IsWindow(hWnd)) return;
+  if (g_unloading || fullWidthOrOverflow || g_settings.userDefinedFullWidthTaskbarBackground ||
+      state.wasOverflowing) {
+    if (state.hitRgnApplied) {
+      RestoreTaskbarHitRegion(hWnd, &state);
+    }
+    return;
+  }
+  RECT taskbarRect{};
+  if (!GetWindowRect(hWnd, &taskbarRect)) return;
+  const int wndW = taskbarRect.right - taskbarRect.left;
+  const int wndH = taskbarRect.bottom - taskbarRect.top;
+  auto root = state.traceRoot.get();
+  const double rootWidth =
+      root ? static_cast<double>(root.ActualWidth()) : static_cast<double>(state.lastRootWidth);
+  if (wndW <= 0 || wndH <= 0 || rootWidth <= 1.0 || pillWidthDip <= 1.0 || !state.pillShapeVisual) {
+    return;
+  }
+  const double scale = static_cast<double>(wndW) / rootWidth;
+  const double pillHeightDip = static_cast<double>(state.pillShapeVisual.Size().y);
+  if (pillHeightDip <= 1.0) return;
+  const double pillTopDip = state.pillLocalTopDip;
+  const double cornerRadiusDip =
+      state.pillCornerRadius >= 0.0f
+          ? static_cast<double>(state.pillCornerRadius)
+          : static_cast<double>(g_settings.userDefinedTaskbarCornerRadius);
+  constexpr int kMarginPx = 1;
+  const int leftPx =
+      std::clamp(static_cast<int>(std::floor(pillLeftDip * scale)) - kMarginPx, 0, wndW);
+  const int rightPx = std::clamp(
+      static_cast<int>(std::ceil((pillLeftDip + pillWidthDip) * scale)) + kMarginPx, 0, wndW);
+  const int topPx =
+      std::clamp(static_cast<int>(std::floor(pillTopDip * scale)) - kMarginPx, 0, wndH);
+  const int bottomUnclampedPx =
+      std::max(topPx + 1,
+               static_cast<int>(std::ceil((pillTopDip + pillHeightDip) * scale)) + kMarginPx);
+  if (rightPx <= leftPx) return;
+  int diamPx = std::max(0, static_cast<int>(std::lround(2.0 * (cornerRadiusDip * scale + kMarginPx))));
+  diamPx = std::min(diamPx, std::min(rightPx - leftPx, bottomUnclampedPx - topPx));
+  if (state.hitRgnApplied && state.hitRgnRect.left == leftPx && state.hitRgnRect.top == topPx &&
+      state.hitRgnRect.right == rightPx && state.hitRgnRect.bottom == bottomUnclampedPx &&
+      state.hitRgnDiam == diamPx) {
+    RECT curBox{};
+    const int curType = GetWindowRgnBox(hWnd, &curBox);
+    const int expectedBoxBottom = std::min(bottomUnclampedPx, wndH);
+    if (curType != ERROR && std::abs(curBox.left - leftPx) <= 2 &&
+        std::abs(curBox.top - topPx) <= 2 && std::abs(curBox.right - rightPx) <= 2 &&
+        std::abs(curBox.bottom - expectedBoxBottom) <= 2) {
+      return;
+    }
+  }
+  // GDI CreateRoundRectRgn excludes the right/bottom edge pixel, so add +1 to match [left, right).
+  HRGN hRgn = CreateRoundRectRgn(leftPx, topPx, rightPx + 1, bottomUnclampedPx + 1, diamPx, diamPx);
+  if (!hRgn) return;
+  if (SetWindowRgn(hWnd, hRgn, FALSE) == 0) {
+    DeleteObject(hRgn);
+    return;
+  }
+  state.hitRgnApplied = true;
+  state.hitRgnRect = {leftPx, topPx, rightPx, bottomUnclampedPx};
+  state.hitRgnDiam = diamPx;
+  if (g_layoutTraceEnabled) {
+    wchar_t row[224];
+    swprintf_s(row, L"hit-rgn: l=%d t=%d r=%d b=%d diam=%d wnd=%dx%d",
+               leftPx, topPx, rightPx, bottomUnclampedPx, diamPx, wndW, wndH);
+    AppendTextTrace(row);
+  }
+}
+
 // Writes every horizontal carrier once, absolutely, from a single RigSample evaluated on our clock.
 // Shared by DriveRigFrame (Rendering tick) and synchronous LayoutUpdated / SizeChanged compensation
 // so shell re-arrangements never expose a one-frame jump or tray invasion before the next tick.
@@ -10204,12 +10367,13 @@ bool WriteHorizontalCarriers(TaskbarState& state, RigSample const& r, bool emitT
 
   const double pl = r.left;
   const double pw = r.width;
-  const double widgetLeft = pl + r.padding;
-  const double widgetRight = widgetLeft + r.widgetWidth;
-  const double clusterLeft = widgetRight + r.widgetGap;
-  const double clusterRight = clusterLeft + r.clusterWidth;
-  const double trayLeft = clusterRight + r.clusterGap;
-  const double trayRight = trayLeft + r.trayWidth;
+  const RigSections s = ComputeRigSections(r);
+  const double widgetLeft = s.widgetLeft;
+  const double widgetRight = s.widgetRight;
+  const double clusterLeft = s.clusterLeft;
+  const double clusterRight = s.clusterRight;
+  const double trayLeft = s.trayLeft;
+  const double trayRight = s.trayRight;
 
   const double layoutNow = LayoutLeftInRoot(startButton, root);
   const double rootShift = clusterLeft - layoutNow;
@@ -10228,15 +10392,15 @@ bool WriteHorizontalCarriers(TaskbarState& state, RigSample const& r, bool emitT
                                                     static_cast<double>(state.rigDurMs),
                                                 0.0, 1.0)
                                    : 1.0);
-    wchar_t row[520];
+    wchar_t row[544];
     swprintf_s(row,
                L"rig: seg=%d pl=%.2f pr=%.2f pw=%.2f wl=%.2f wr=%.2f cl=%.2f cr=%.2f tl=%.2f "
                L"tr=%.2f ckr=%.2f g1=%.2f g2=%.2f now=%lld rawP=%.3f layout=%.2f rootShift=%.2f "
-               L"trayLayout=%.2f trayOff=%.2f",
+               L"trayLayout=%.2f trayOff=%.2f wlm=%d wp=%d",
                state.rigSegId, pl, pl + pw, pw, widgetLeft, widgetRight, clusterLeft,
-               clusterRight, trayLeft, trayRight, trayRight, clusterLeft - widgetRight,
-               trayLeft - clusterRight, static_cast<long long>(nowMs), rawP, layoutNow, rootShift,
-               trayLayoutNow, trayOffsetNow);
+               clusterRight, trayLeft, trayRight, trayRight, s.gap1,
+               s.gap2, static_cast<long long>(nowMs), rawP, layoutNow, rootShift,
+               trayLayoutNow, trayOffsetNow, r.widgetLeftmost ? 1 : 0, r.widgetPresent ? 1 : 0);
     AppendTextTrace(row);
   }
 
@@ -10273,16 +10437,21 @@ bool WriteHorizontalCarriers(TaskbarState& state, RigSample const& r, bool emitT
                static_cast<long long>(WallClockMs()));
     AppendTextTrace(row);
   }
-  double hostOffset = 0.0;
-  if (auto hostVisual =
-          winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(host)) {
-    hostOffset = static_cast<double>(hostVisual.Offset().x);
-  }
-  if (auto panelVisual =
-          winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(panel)) {
-    panelVisual.StopAnimation(L"Offset");
-    panelVisual.Offset({static_cast<float>(widgetLeft - rootShift - hostOffset),
-                        panelVisual.Offset().y, panelVisual.Offset().z});
+  if (r.widgetPresent && panel) {
+    double hostOffset = 0.0;
+    if (host) {
+      if (auto hostVisual =
+              winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(
+                  host)) {
+        hostOffset = static_cast<double>(hostVisual.Offset().x);
+      }
+    }
+    if (auto panelVisual =
+            winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(panel)) {
+      panelVisual.StopAnimation(L"Offset");
+      panelVisual.Offset({static_cast<float>(widgetLeft - rootShift - hostOffset),
+                          panelVisual.Offset().y, panelVisual.Offset().z});
+    }
   }
   if (auto gridVisual =
           winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(grid)) {
@@ -10300,6 +10469,7 @@ bool WriteHorizontalCarriers(TaskbarState& state, RigSample const& r, bool emitT
                                    : static_cast<float>(trayHost.Translation().y);
     ApplyTrayHostTranslation(state, trayHost, desiredHostX, desiredHostY);
   }
+  UpdateTaskbarHitRegion(state, pl, pw, false);
   return true;
 }
 
@@ -10324,8 +10494,9 @@ void ReassertHorizontalCarriersOnLayoutPass(TaskbarState& state, std::wstring co
           ? state.rigLastRenderMs
           : NowMs();
   const RigSample r = EvalRig(state, evalMs);
-  const double clusterLeft = r.left + r.padding + r.widgetWidth + r.widgetGap;
-  const double trayLeft = clusterLeft + r.clusterWidth + r.clusterGap;
+  const RigSections s = ComputeRigSections(r);
+  const double clusterLeft = s.clusterLeft;
+  const double trayLeft = s.trayLeft;
   const double layoutNow = LayoutLeftInRoot(startButton, root);
   const double trayLayoutNow = LayoutLeftInRoot(grid, root);
   const double desiredRootShift = clusterLeft - layoutNow;
@@ -10419,7 +10590,10 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
     state.rigLastRenderMs = 0;
     if (state.rigPending) {
       state.rigPending = false;
-      if (std::abs(state.rigPendLeft - state.rigToLeft) >= 1.0 ||
+      const bool orderChanged = state.rigPendWidgetLeftmost != state.rigToWidgetLeftmost ||
+                                state.rigPendWidgetPresent != state.rigToWidgetPresent;
+      if (orderChanged ||
+          std::abs(state.rigPendLeft - state.rigToLeft) >= 1.0 ||
           std::abs(state.rigPendWidth - state.rigToWidth) >= 1.0) {
         state.rigFromLeft = state.rigToLeft;
         state.rigFromWidth = state.rigToWidth;
@@ -10437,18 +10611,21 @@ void DriveRigFrame(TaskbarState& state, int64_t nowMs) {
         state.rigToClusterWidth = state.rigPendClusterWidth;
         state.rigToClusterGap = state.rigPendClusterGap;
         state.rigToTrayWidth = state.rigPendTrayWidth;
+        state.rigToWidgetLeftmost = state.rigPendWidgetLeftmost;
+        state.rigToWidgetPresent = state.rigPendWidgetPresent;
         state.rigStartMs = nowMs;
         state.rigStartPending = true;
         state.rigDurMs = kDockSlideMs;
         state.rigActive = true;
         ++state.rigSegId;
-        wchar_t row[256];
+        wchar_t row[288];
         swprintf_s(row,
                    L"rig-arm: seg=%d armed=1 run=0 dLeft=%.2f dWidth=%.2f hold=%d skip=%d "
-                   L"fromL=%.2f fromW=%.2f",
+                   L"fromL=%.2f fromW=%.2f wlm=%d wp=%d",
                    state.rigSegId, state.rigToLeft - state.rigFromLeft,
                    state.rigToWidth - state.rigFromWidth, state.rigHoldApplies, state.rigSkipApplies,
-                   state.rigFromLeft, state.rigFromWidth);
+                   state.rigFromLeft, state.rigFromWidth,
+                   state.rigToWidgetLeftmost ? 1 : 0, state.rigToWidgetPresent ? 1 : 0);
         AppendTextTrace(row);
       }
     }
@@ -11074,34 +11251,14 @@ DockLayout ComputeDockLayout(DockInputs const& in) {
   layout.widgetPresent = in.widgetPresent;
   layout.widgetLeftmost = in.widgetPresent && in.widgetLeftmost;
 
-  // The tray keeps room for the widget beside it, as before.
-  // The widget only reserves room next to the tray when it is not the leftmost
-  // section; when it leads the dock its width is already accounted for there.
-  if (in.widgetPresent && !layout.widgetLeftmost) {
-    layout.trayGapWithWidget =
-        static_cast<double>(in.trayGap) + static_cast<double>(in.widgetLayoutWidth) +
-        static_cast<double>(kWidgetOverlapCorrection + in.trayGap);
-  } else {
-    layout.trayGapWithWidget = static_cast<double>(in.trayGap);
-  }
-  // The gap a leading widget keeps before the cluster is reserved in the tray box, so the pill's
-  // length is exactly `padding * 2 + widget + cluster + tray` (R21): the three measured section
-  // widths and the setting, nothing else. No ink inset is subtracted here - the padding is measured
-  // to the section box, and whatever margin a box keeps inside itself is the shell's own layout.
-  const double leadingWidgetGap =
-      layout.widgetLeftmost ? static_cast<double>(in.trayGap) : 0.0;
-  layout.trayWidth = static_cast<double>(static_cast<unsigned int>(
-      in.trayContentWidth + layout.trayGapWithWidget + leadingWidgetGap));
-  layout.dockWidth = in.clusterWidth + layout.trayWidth + layout.padding * 2.0;
-  // A leading widget occupies a slot before the cluster, so the dock has to reserve its width.
-  // It is never part of the measured cluster width: CalculateValidChildrenWidth skips
-  // Taskbar.AugmentedEntryPointButton by class name, whether or not the widget is a repeater
-  // child. Gating this on !widgetInCluster therefore dropped the widget from the dock whenever it
-  // was in the repeater - the pill came out exactly widgetLayoutWidth + trayGap too narrow and the
-  // tray and the clock were drawn past its right edge (measured: dock 687, tray right 1265.5).
-  if (layout.widgetLeftmost) {
-    layout.dockWidth += static_cast<double>(in.widgetLayoutWidth);
-  }
+  // Keep gaps explicit in all orders so dockWidth == padding*2 + widget + cluster + trayWidth
+  // (R21) without hiding widgetLayoutWidth inside trayGapWithWidget when WidgetLeftmost=0.
+  const double gapBeforeCenter = in.widgetPresent ? static_cast<double>(in.trayGap) : 0.0;
+  const double gapBeforeTray = static_cast<double>(in.trayGap);
+  layout.trayGapWithWidget = gapBeforeTray;
+  layout.trayWidth = in.trayContentWidth + gapBeforeCenter + gapBeforeTray;
+  layout.dockWidth = in.clusterWidth + layout.trayWidth + layout.padding * 2.0 +
+                     (in.widgetPresent ? static_cast<double>(in.widgetLayoutWidth) : 0.0);
   // The start button's section is part of the dock too. Its width was previously inside the
   // measured cluster span, so this keeps the total unchanged when the shell has not moved it.
   if (in.startButtonSection) {
@@ -11189,7 +11346,9 @@ DockLayout ComputeDockLayout(DockInputs const& in) {
   widget.defaultStart = in.widgetDefaultStart;
   widget.parent = DockSection::Taskbar;
   widget.targetStart =
-      (layout.widgetLeftmost ? contentLeft : taskbar.targetStart + in.clusterWidth) +
+      (layout.widgetLeftmost
+           ? contentLeft
+           : taskbar.targetStart + in.clusterWidth + static_cast<double>(in.trayGap)) +
       static_cast<double>(kWidgetPanelNudge);
 
   std::size_t index = 0;
@@ -12317,13 +12476,21 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
                                                    : static_cast<double>(layout.dockWidth));
   const double nextLeft = static_cast<double>((rootWidth - nextWidth) / 2.0);
   const double nextPadding = layout.padding;
-  const double nextWidgetWidth = inputs.widgetLayoutWidth;
-  const double nextWidgetGap = static_cast<double>(inputs.trayGap);
+  const bool nextWidgetPresent = inputs.widgetPresent;
+  const bool nextWidgetLeftmost = layout.widgetLeftmost;
+  const double nextWidgetWidth = nextWidgetPresent ? inputs.widgetLayoutWidth : 0.0;
+  const double nextWidgetGap = nextWidgetPresent ? static_cast<double>(inputs.trayGap) : 0.0;
   const double nextClusterWidth = inputs.clusterWidth;
-  const double nextClusterGap = layout.trayGapWithWidget;
+  const double nextClusterGap = static_cast<double>(inputs.trayGap);
   const double nextTrayWidth = inputs.trayContentWidth;
+  const RigSample nextSample{nextLeft, nextWidth, nextPadding, nextWidgetWidth, nextWidgetGap,
+                             nextClusterWidth, nextClusterGap, nextTrayWidth,
+                             nextWidgetLeftmost, nextWidgetPresent};
+  const RigSections nextSec = ComputeRigSections(nextSample);
   const bool modelUnchanged =
       state.rigSegId > 0 &&
+      state.rigToWidgetLeftmost == nextWidgetLeftmost &&
+      state.rigToWidgetPresent == nextWidgetPresent &&
       std::abs(state.rigToLeft - nextLeft) <= 0.5 &&
       std::abs(state.rigToWidth - nextWidth) <= 0.5 &&
       std::abs(state.rigToPadding - nextPadding) <= 0.5 &&
@@ -12339,10 +12506,11 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
           ? winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(
                 rootGridTaskBar)
           : nullptr;
-  const double clusterLeftEnd = nextLeft + nextPadding + nextWidgetWidth + nextWidgetGap;
+  const double clusterLeftEnd = nextSec.clusterLeft;
   const double layoutAtGate =
       startButtonElement ? LayoutLeftInRoot(startButtonElement, xamlRootContent)
                          : std::numeric_limits<double>::quiet_NaN();
+  state.hitRgnHwnd = FindTaskbarWndForMonitor(monitorName);
   // R27: vertical targets measured from the live tree on every apply. The pill paints at the top
   // of the taskbar frame; the sections' native slot is the shell's repeater inset. Each carrier is
   // solved from the measured pill rect and the section's own measured height / offsets - never
@@ -12552,7 +12720,7 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
     }
     AppendTextTrace(vrow);
   };
-  const double trayLeftEnd = clusterLeftEnd + nextClusterWidth + nextClusterGap;
+  const double trayLeftEnd = nextSec.trayLeft;
   const double trayLayoutAtGate = LayoutLeftInRoot(systemTrayFrameGrid, xamlRootContent);
   const bool visualsHold =
       state.rigSegId > 0 &&
@@ -12571,6 +12739,15 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
     // Y deviation is owned by the independent carrier helper; it never influences the gate above,
     // never arms/restarts a horizontal rig segment and never runs the full ApplyStyle path.
     ReassertVerticalCarriers(state, L"gate-early");
+    if (backgroundFillChild && xamlRootContent) {
+      state.pillLocalTopDip =
+          CompositionOffsetYInRoot(backgroundFillChild, xamlRootContent) +
+          (state.pillShapeVisual ? static_cast<double>(state.pillShapeVisual.Offset().y) : 0.0) +
+          (state.pillGeometry ? static_cast<double>(state.pillGeometry.Offset().y) : 0.0);
+    }
+    UpdateTaskbarHitRegion(
+        state, state.rigToLeft, state.rigToWidth,
+        g_settings.userDefinedFullWidthTaskbarBackground || isOverflowing);
     EmitVAlignGate();
     return true;
   }
@@ -12793,6 +12970,9 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
       const double dLeftNow = std::abs(nextLeft - state.rigToLeft);
       const double dWidthNow = std::abs(nextWidth - state.rigToWidth);
       const bool rigEverArmed = state.rigSegId > 0;
+      const bool orderChanged =
+          rigEverArmed && (state.rigToWidgetLeftmost != nextWidgetLeftmost ||
+                           state.rigToWidgetPresent != nextWidgetPresent);
       bool rigArmed = false;
       if (rigRunning) {
         // Merge: a model change that arrives mid-segment is only recorded. The running segment is
@@ -12806,18 +12986,21 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
         state.rigPendClusterWidth = nextClusterWidth;
         state.rigPendClusterGap = nextClusterGap;
         state.rigPendTrayWidth = nextTrayWidth;
+        state.rigPendWidgetLeftmost = nextWidgetLeftmost;
+        state.rigPendWidgetPresent = nextWidgetPresent;
         ++state.rigHoldApplies;
-      } else if (!rigEverArmed || dLeftNow >= 1.0 || dWidthNow >= 1.0 || !visualsHold) {
+      } else if (!rigEverArmed || orderChanged || dLeftNow >= 1.0 || dWidthNow >= 1.0 || !visualsHold) {
         // Dead zone: a model that moved less than 1 dip in pill left AND width is not a new
-        // segment and writes nothing. A visual the shell reset (visualsHold false) is rewritten
-        // once without moving.
+        // segment and writes nothing. A visual the shell reset (visualsHold false) or a widget
+        // side swap (orderChanged) is rewritten immediately.
         rigArmed = true;
         RigSample from;
         if (rigEverArmed) {
           from = EvalRig(state, segmentStart);
+          from.widgetLeftmost = nextWidgetLeftmost;
+          from.widgetPresent = nextWidgetPresent;
         } else {
-          from = RigSample{nextLeft, nextWidth, nextPadding, nextWidgetWidth, nextWidgetGap,
-                           nextClusterWidth, nextClusterGap, nextTrayWidth};
+          from = nextSample;
         }
         state.rigActive = true;
         state.rigPending = false;
@@ -12842,6 +13025,8 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
         state.rigToClusterWidth = nextClusterWidth;
         state.rigToClusterGap = nextClusterGap;
         state.rigToTrayWidth = nextTrayWidth;
+        state.rigToWidgetLeftmost = nextWidgetLeftmost;
+        state.rigToWidgetPresent = nextWidgetPresent;
         // No per-carrier compositor animations exist: the Rendering callback is the only writer.
         if (rootGridTaskBarVisual) rootGridTaskBarVisual.StopAnimation(L"Offset");
         if (widgetVisual) widgetVisual.StopAnimation(L"Offset");
@@ -12854,13 +13039,14 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
         ++state.rigSkipApplies;
       }
       {
-        wchar_t row[288];
+        wchar_t row[320];
         swprintf_s(row,
                    L"rig-arm: seg=%d armed=%d run=%d dLeft=%.2f dWidth=%.2f hold=%d skip=%d "
-                   L"fromL=%.2f fromW=%.2f toL=%.2f toW=%.2f",
+                   L"fromL=%.2f fromW=%.2f toL=%.2f toW=%.2f wlm=%d wp=%d",
                    state.rigSegId, rigArmed ? 1 : 0, rigRunning ? 1 : 0, dLeftNow, dWidthNow,
                    state.rigHoldApplies, state.rigSkipApplies, state.rigFromLeft,
-                   state.rigFromWidth, state.rigToLeft, state.rigToWidth);
+                   state.rigFromWidth, state.rigToLeft, state.rigToWidth,
+                   nextWidgetLeftmost ? 1 : 0, nextWidgetPresent ? 1 : 0);
         AppendTextTrace(row);
       }
     } else {
@@ -13297,12 +13483,23 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
   }
   state.wasOverflowing = isOverflowing;
   state.lastTargetWidth = targetWidthRect;
+  if (!g_unloading && backgroundFillChild && xamlRootContent) {
+    state.pillLocalTopDip =
+        CompositionOffsetYInRoot(backgroundFillChild, xamlRootContent) +
+        (state.pillShapeVisual ? static_cast<double>(state.pillShapeVisual.Offset().y) : 0.0) +
+        (state.pillGeometry ? static_cast<double>(state.pillGeometry.Offset().y) : 0.0);
+    const double hitLeft = state.rigSegId > 0 ? state.rigToLeft : static_cast<double>(pillScreenLeft);
+    const double hitWidth = state.rigSegId > 0 ? state.rigToWidth : static_cast<double>(targetWidthRect);
+    UpdateTaskbarHitRegion(
+        state, hitLeft, hitWidth,
+        g_settings.userDefinedFullWidthTaskbarBackground || isOverflowing);
+  }
   // Card 45 / R21: the pill's length is exactly the three measured section boxes plus the padding
   // twice (a detached start button is a fourth box), and the geometry this apply wrote must match
   // that sum. `painted` is the geometry read back from the compositor object, not the value that was
   // just written into it.
   {
-    const double padEqWidget = layout.widgetLeftmost ? inputs.widgetLayoutWidth : 0.0;
+    const double padEqWidget = inputs.widgetPresent ? inputs.widgetLayoutWidth : 0.0;
     const double padEqStart = inputs.startButtonSection ? inputs.startButtonWidth : 0.0;
     const double padEqSum = layout.padding * 2.0 + padEqWidget + inputs.clusterWidth +
                             layout.trayWidth + padEqStart;
@@ -13319,7 +13516,7 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
   }
   // R22: the three sections' edges, all in ONE space (`root`, DIP) and all derived from the single
   // clock's own model - the numbers we write into the carriers. uwpspy is the independent check that
-  // they are painted where this says (widget/cluster/tray: 439.5 / 601.5 / 852.5 on the 737-dip dock).
+  // they are painted where this says.
   {
     // The segment's endpoint, not the current instant: this line is compared against uwpspy once a
     // segment has landed, and the endpoint is what the carriers are written to.
@@ -13327,27 +13524,18 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
     if (state.rigSegId > 0) {
       r = RigSample{state.rigToLeft, state.rigToWidth, state.rigToPadding, state.rigToWidgetWidth,
                     state.rigToWidgetGap, state.rigToClusterWidth, state.rigToClusterGap,
-                    state.rigToTrayWidth};
+                    state.rigToTrayWidth, state.rigToWidgetLeftmost, state.rigToWidgetPresent};
     } else {
-      r = RigSample{nextLeft, nextWidth, nextPadding, nextWidgetWidth, nextWidgetGap,
-                    nextClusterWidth, nextClusterGap, nextTrayWidth};
+      r = nextSample;
     }
-    const double widgetLeftNow = r.left + r.padding;
-    const double widgetRightNow = widgetLeftNow + r.widgetWidth;
-    const double clusterLeftNow = widgetRightNow + r.widgetGap;
-    const double clusterRightNow = clusterLeftNow + r.clusterWidth;
-    const double trayLeftNow = clusterRightNow + r.clusterGap;
-    const double trayRightNow = trayLeftNow + r.trayWidth;
-    const double gapWidgetCluster = clusterLeftNow - widgetRightNow;
-    const double gapClusterTray = trayLeftNow - clusterRightNow;
-    const bool overlap =
-        (inputs.widgetPresent && gapWidgetCluster < -0.5) || gapClusterTray < -0.5;
+    const RigSections s = ComputeRigSections(r);
+    const bool overlap = (r.widgetPresent && s.gap1 < -0.5) || s.gap2 < -0.5;
     wchar_t row[384];
     swprintf_s(row,
                L"overlap: space=root widget=[%.2f,%.2f] cluster=[%.2f,%.2f] tray=[%.2f,%.2f] "
-               L"gaps=%.2f,%.2f seg=%d result=%s",
-               widgetLeftNow, widgetRightNow, clusterLeftNow, clusterRightNow, trayLeftNow,
-               trayRightNow, gapWidgetCluster, gapClusterTray, state.rigSegId,
+               L"gaps=%.2f,%.2f seg=%d wlm=%d result=%s",
+               s.widgetLeft, s.widgetRight, s.clusterLeft, s.clusterRight, s.trayLeft,
+               s.trayRight, s.gap1, s.gap2, state.rigSegId, r.widgetLeftmost ? 1 : 0,
                overlap ? L"OVERLAP" : L"OK");
     AppendTextTrace(row);
   }
@@ -13359,16 +13547,17 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
     auto startEl = state.traceStartButton.get();
     auto panelEl = state.traceWidgetPanel.get();
     auto gridEl = state.slideTrayGrid.get();
-    if (rootEl && startEl && panelEl && gridEl) {
+    if (rootEl && startEl && gridEl && (!inputs.widgetPresent || panelEl)) {
       RigSample r;
       if (state.rigSegId > 0) {
         r = RigSample{state.rigToLeft, state.rigToWidth, state.rigToPadding,
                       state.rigToWidgetWidth, state.rigToWidgetGap, state.rigToClusterWidth,
-                      state.rigToClusterGap, state.rigToTrayWidth};
+                      state.rigToClusterGap, state.rigToTrayWidth, state.rigToWidgetLeftmost,
+                      state.rigToWidgetPresent};
       } else {
-        r = RigSample{nextLeft, nextWidth, nextPadding, nextWidgetWidth, nextWidgetGap,
-                      nextClusterWidth, nextClusterGap, nextTrayWidth};
+        r = nextSample;
       }
+      const RigSections s = ComputeRigSections(r);
       double widgetDrawnL = 0.0;
       double widgetW = 0.0;
       double startDrawnL = 0.0;
@@ -13380,26 +13569,37 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
                                              winrt::Windows::Foundation::Point{0.0f, 0.0f})
                                          .X);
         };
-        widgetDrawnL = ttvX(panelEl);
-        widgetW = static_cast<double>(panelEl.ActualWidth());
+        if (r.widgetPresent && panelEl) {
+          widgetDrawnL = ttvX(panelEl);
+          widgetW = static_cast<double>(panelEl.ActualWidth());
+        }
         startDrawnL = ttvX(startEl);
         trayDrawnL = ttvX(gridEl);
       } catch (...) {
       }
-      const double clusterLeftModel = r.left + r.padding + r.widgetWidth + r.widgetGap;
-      const double trayLeftModel = clusterLeftModel + r.clusterWidth + r.clusterGap;
       const double clusterDrawnR = startDrawnL + r.clusterWidth;
       const double trayDrawnR = trayDrawnL + r.trayWidth;
-      const double gap1 = startDrawnL - (widgetDrawnL + widgetW);
-      const double gap2 = trayDrawnL - clusterDrawnR;
-      const bool overlapMeasured = gap1 < -0.5 || gap2 < -0.5;
+      double gap1 = 0.0;
+      double gap2 = 0.0;
+      if (r.widgetPresent && r.widgetLeftmost) {
+        gap1 = startDrawnL - (widgetDrawnL + widgetW);
+        gap2 = trayDrawnL - clusterDrawnR;
+      } else if (r.widgetPresent) {
+        gap1 = widgetDrawnL - clusterDrawnR;
+        gap2 = trayDrawnL - (widgetDrawnL + widgetW);
+      } else {
+        gap1 = 0.0;
+        gap2 = trayDrawnL - clusterDrawnR;
+      }
+      const bool overlapMeasured = (r.widgetPresent && gap1 < -0.5) || gap2 < -0.5;
       wchar_t row[448];
       swprintf_s(row,
                  L"overlap-measured: widget=[%.2f,%.2f] cluster=[%.2f,%.2f] tray=[%.2f,%.2f] "
-                 L"gaps=%.2f,%.2f cl=%.2f dcl=%.2f dtr=%.2f result=%s",
+                 L"gaps=%.2f,%.2f cl=%.2f dcl=%.2f dtr=%.2f wlm=%d result=%s",
                  widgetDrawnL, widgetDrawnL + widgetW, startDrawnL, clusterDrawnR, trayDrawnL,
-                 trayDrawnR, gap1, gap2, clusterLeftModel, startDrawnL - clusterLeftModel,
-                 trayDrawnL - trayLeftModel, overlapMeasured ? L"OVERLAP" : L"OK");
+                 trayDrawnR, gap1, gap2, s.clusterLeft, startDrawnL - s.clusterLeft,
+                 trayDrawnL - s.trayLeft, r.widgetLeftmost ? 1 : 0,
+                 overlapMeasured ? L"OVERLAP" : L"OK");
       AppendTextTrace(row);
     }
   }
@@ -14780,6 +14980,13 @@ void CleanupXamlBindingsOnUiThread() {
   DetachLayoutProbe();
   UnbindTraySizeHandlers();
   UnbindTrayFrameCentered();
+  for (auto& entry : g_taskbarStates) {
+    RestoreTaskbarHitRegion(entry.second.hitRgnHwnd, &entry.second);
+  }
+  if (g_uiTaskbarHwnd && IsWindow(g_uiTaskbarHwnd)) {
+    SetWindowRgn(g_uiTaskbarHwnd, nullptr, TRUE);
+  }
+  AppendTextTrace(L"unload-clean: taskbar window region cleared");
   try {
     CleanupDebounce();
   } catch (winrt::hresult_error const& e) {

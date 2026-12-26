@@ -319,12 +319,10 @@ extern bool g_taskbarClusterDeltaValid;
 
 void UpdatePinnedSystemButtonMargin(FrameworkElement element) {
     SystemButton self = IdentifySystemButton(element);
-    // With WidgetLeftmost the dock is sized from the measured cluster, so collapsing a
-    // pinned button feeds back into the measurement: collapse -> 44 px narrower -> the
-    // dock shrinks -> the crowding test sees room again -> expand -> 44 px wider -> and
-    // the loop restarts. The trace caught the cluster alternating 353/309 because of it.
-    // The dock has room by construction in this mode, so the automatic collapse is off.
-    if (g_settings.userDefinedWidgetLeftmost) {
+    // The dock is sized from the measured cluster in both WidgetLeftmost=1 and
+    // WidgetLeftmost=0 modes, never pinning Start at x=0. Collapsing a pinned
+    // button feeds back into the measurement and causes an oscillation loop.
+    if (!g_unloading) {
         return;
     }
     if (g_unloading || !IsPinnedClusterButton(self)) {
@@ -1075,15 +1073,9 @@ using TaskbarFrame_get_Alignment_t = HRESULT(WINAPI*)(void* pThis,
 TaskbarFrame_get_Alignment_t TaskbarFrame_get_Alignment_Original;
 HRESULT WINAPI TaskbarFrame_get_Alignment_Hook(void* pThis, int* alignment) {
     HRESULT hr = TaskbarFrame_get_Alignment_Original(pThis, alignment);
-    // Only when the start button really is pinned to the left. With WidgetLeftmost the
-    // button sits in the middle of the dock, so reporting left alignment made the
-    // start button's context menu open at the screen's left edge instead of over the
-    // button; the shell's own alignment places it correctly.
-    if (SUCCEEDED(hr) && !g_unloading && g_inShowStartButtonContextMenu &&
-        !g_settings.userDefinedWidgetLeftmost) {
-        *alignment = 0;  // TaskbarAlignment::Left
-    }
-
+    // Start button always lives inside the centered dock pill in both
+    // WidgetLeftmost=1 and WidgetLeftmost=0 modes, so the shell's own alignment
+    // places the Start context menu over the button.
     return hr;
 }
 using AugmentedEntryPointButton_UpdateButtonPadding_t =

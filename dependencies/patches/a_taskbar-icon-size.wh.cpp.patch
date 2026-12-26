@@ -72,7 +72,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
  std::atomic<bool> g_unloading;
  std::atomic<int> g_hookCallCounter;
  
-@@ -232,6 +289,11 @@
+@@ -242,6 +299,11 @@
  void ApplySettingsDebounced();
  void ApplySettingsFromTaskbarThreadIfRequired();
  bool g_invalidateDimensions =true;
@@ -84,7 +84,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
  bool IsStartMenuOrbLeftAligned() {
      DWORD value = 0;
      DWORD size = sizeof(value);
-@@ -391,6 +453,29 @@
+@@ -401,6 +463,29 @@
  }
  
  bool IsVerticalTaskbar() {
@@ -114,7 +114,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
      APPBARDATA appBarData = {
          .cbSize = sizeof(APPBARDATA),
      };
-@@ -656,10 +741,19 @@
+@@ -666,10 +751,19 @@
                                               void* param4) {
      
  
@@ -134,7 +134,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
      }
  }
  
-@@ -1605,6 +1699,9 @@
+@@ -1615,6 +1709,9 @@
      int ret = TaskbarFrame_MeasureOverride_Original(pThis, size, resultSize);
  
      g_pendingMeasureOverride = false;
@@ -144,7 +144,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
  
      g_hookCallCounter--;
  
-@@ -2076,6 +2173,11 @@
+@@ -2086,6 +2183,11 @@
              }
          }
      }
@@ -156,7 +156,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
  }
  
  // Taskbar extensions, such as the search button, size their icons with the
-@@ -2692,17 +2794,27 @@
+@@ -2702,17 +2804,27 @@
  
  void LoadSettingsTBIconSize() {
      g_settings_tbiconsize.taskbarHeight = Wh_GetIntSetting(L"TaskbarHeight");
@@ -191,7 +191,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
  }
  
  HWND FindCurrentProcessTaskbarWnd() {
-@@ -2748,6 +2860,7 @@
+@@ -2758,6 +2870,7 @@
          g_taskbarHeight = taskbarHeight;
          return;
      }
@@ -199,7 +199,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
  
      Wh_Log(L"Applying settings for taskbar %08X",
             (DWORD)(DWORD_PTR)hTaskbarWnd);
-@@ -2778,9 +2891,23 @@
+@@ -2788,9 +2901,23 @@
              MulDiv(taskbarRect.bottom - taskbarRect.top, 96, dpiY);
      }
  
@@ -224,7 +224,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
          g_pendingMeasureOverride = true;
  
          // Temporarily change the height to force a UI refresh.
-@@ -2796,14 +2923,9 @@
+@@ -2806,14 +2933,9 @@
          SendMessage(hTaskbarWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE,
                      0);
  
@@ -242,7 +242,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
      }
  
      g_pendingMeasureOverride = true;
-@@ -2817,33 +2939,81 @@
+@@ -2827,33 +2949,81 @@
      }
  
      // Trigger TrayUI::_HandleSettingChange.
@@ -344,7 +344,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
  }
  
  bool HookSystemTraySymbols(HMODULE module) {
-@@ -3138,8 +3308,8 @@
+@@ -3148,8 +3318,8 @@
              },
              {
                  {LR"(protected: virtual void __cdecl winrt::Taskbar::implementation::ExperienceToggleButton::UpdateButtonPadding(void))"},
@@ -355,7 +355,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
              },
              {
                  // Sizes the progress indicator of a taskbar button.
-@@ -3227,24 +3397,37 @@
+@@ -3237,24 +3407,37 @@
  
      // Alias for the extract_mod_symbols.py script.
      using COMBINED_SH = WindhawkUtils::SYMBOL_HOOK;
@@ -399,7 +399,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
  
      if (TaskListButton_IconHeight_Original) {
          TaskListButton_IconHeight_InitOffsets();
-@@ -3388,11 +3571,19 @@
+@@ -3398,11 +3581,19 @@
          },
      };
  
@@ -420,7 +420,7 @@ diff --git a/dependencies/modified-dependencies/a_taskbar-icon-size.wh.cpp b/dep
      return true;
  }
  
-@@ -3649,9 +3840,20 @@
+@@ -3659,9 +3850,20 @@
  void Wh_ModUninitTBIconSize() {
      
  

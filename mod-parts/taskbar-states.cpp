@@ -76,10 +76,14 @@ struct TaskbarState {
   double rigFromClusterWidth{0.0}, rigToClusterWidth{0.0};
   double rigFromClusterGap{0.0}, rigToClusterGap{0.0};
   double rigFromTrayWidth{0.0}, rigToTrayWidth{0.0};
+  bool rigToWidgetLeftmost{false};
+  bool rigToWidgetPresent{false};
   // Newest model that arrived while a segment runs (merge: applied after the segment lands).
   bool rigPending{false};
   double rigPendLeft{0.0}, rigPendWidth{0.0}, rigPendPadding{0.0}, rigPendWidgetWidth{0.0};
   double rigPendWidgetGap{0.0}, rigPendClusterWidth{0.0}, rigPendClusterGap{0.0}, rigPendTrayWidth{0.0};
+  bool rigPendWidgetLeftmost{false};
+  bool rigPendWidgetPresent{false};
   // Hover guard counters: applies that hit a running segment (hold, never restart) and applies that
   // were inside the dead zone (<1 dip) and wrote nothing.
   int rigHoldApplies{0};
@@ -113,6 +117,12 @@ struct TaskbarState {
   winrt::Windows::UI::Composition::ShapeVisual pillShapeVisual{nullptr};
   float pillCornerRadius{-1.0f};
   float pillBorderThickness{-1.0f};
+  // Taskbar hit-test window region matching the drawn pill (cleared on full-width/overflow/unload).
+  HWND hitRgnHwnd{nullptr};
+  bool hitRgnApplied{false};
+  RECT hitRgnRect{};
+  int hitRgnDiam{0};
+  double pillLocalTopDip{0.0};
   // Layout trace diagnostic (only while %TEMP%\windock-layout-trace exists).
   double traceClusterTailLayoutRight{0.0};
   double traceClusterTailPaintRight{0.0};
