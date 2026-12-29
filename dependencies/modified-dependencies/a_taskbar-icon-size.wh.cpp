@@ -234,6 +234,12 @@ struct TaskbarState {
   winrt::weak_ref<FrameworkElement> clusterWidgetButton;
   winrt::weak_ref<FrameworkElement> clusterTrayFrame;
   winrt::weak_ref<FrameworkElement> clusterExcludeButton;
+  struct ClusterChildTrack {
+    double lastActualX{0.0};
+    bool clipped{false};
+    winrt::Windows::UI::Composition::CompositionClip savedClip{nullptr};
+  };
+  std::unordered_map<void*, ClusterChildTrack> clusterChildTracks;
   float repeaterNativeX{0.0f};
   bool repeaterNativeCaptured{false};
   // The fill's compositor objects are reused for the whole session (see win-dock-mod.cpp).

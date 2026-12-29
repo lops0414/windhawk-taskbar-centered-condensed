@@ -449,6 +449,12 @@ struct TaskbarState {
   winrt::weak_ref<FrameworkElement> clusterWidgetButton;
   winrt::weak_ref<FrameworkElement> clusterTrayFrame;
   winrt::weak_ref<FrameworkElement> clusterExcludeButton;
+  struct ClusterChildTrack {
+    double lastActualX{0.0};
+    bool clipped{false};
+    winrt::Windows::UI::Composition::CompositionClip savedClip{nullptr};
+  };
+  std::unordered_map<void*, ClusterChildTrack> clusterChildTracks;
   float repeaterNativeX{0.0f};
   bool repeaterNativeCaptured{false};
   // The fill's compositor objects are reused for the whole session (see win-dock-mod.cpp).
@@ -10124,11 +10130,46 @@ void ReassertVerticalCarriers(TaskbarState& state, PCWSTR source);
 
 // Cluster child takeover (cards #48 / #69): the shell gives every cluster child its own 333 ms
 // implicit Offset animation, which makes the painted cluster trail the pill or drift on open/close.
-// Removing only the implicit Offset animation (keeping Opacity) and keeping each child's Visual
-// Offset locked to its live ActualOffset lets RootGrid carry 100% of the smooth 250 ms slide on
-// the single rig clock, with zero discrepancy between Visual.Offset and XAML layout at rest and
-// zero stale +24 dip offset left behind on newly realized buttons (such as Windows Terminal).
-void DriveClusterChildren(TaskbarState& state, bool emitTrace) {
+// Removing only the implicit Offset animation (keeping Opacity) and snapping Visual.Offset.x to
+// ActualOffset.x whenever a child's horizontal slot shifts lets RootGrid carry 100% of the smooth
+// 250 ms slide on the single rig clock. Newly realized buttons whose ActualOffset.x has not yet
+// shifted keep their shell entrance Offset.Y animation intact (avoiding snapping an unloaded
+// DefaultIcon placeholder onto y=0), and any child overflowing [clusterLeft, clusterRight] during
+// a transition is clipped to the cluster bounds so it cannot invade the tray or widget (R22).
+void ClearClusterChildClips(TaskbarState& state) {
+  auto repeater = state.slideRepeater.get();
+  if (!repeater || state.clusterChildTracks.empty()) return;
+  int count = 0;
+  try {
+    count = Media::VisualTreeHelper::GetChildrenCount(repeater);
+  } catch (...) {
+    return;
+  }
+  for (int i = 0; i < count; ++i) {
+    FrameworkElement child{nullptr};
+    try {
+      child = Media::VisualTreeHelper::GetChild(repeater, i).try_as<FrameworkElement>();
+    } catch (...) {
+      continue;
+    }
+    if (!child) continue;
+    auto it = state.clusterChildTracks.find(winrt::get_abi(child));
+    if (it != state.clusterChildTracks.end() && it->second.clipped) {
+      try {
+        if (auto v = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(
+                child)) {
+          v.Clip(it->second.savedClip);
+        }
+      } catch (...) {
+      }
+      it->second.savedClip = nullptr;
+      it->second.clipped = false;
+    }
+  }
+}
+
+void DriveClusterChildren(TaskbarState& state, double clusterLeft, double clusterRight,
+                          double rootShift, bool emitTrace) {
   auto repeater = state.slideRepeater.get();
   if (!repeater) return;
   int count = 0;
@@ -10141,6 +10182,8 @@ void DriveClusterChildren(TaskbarState& state, bool emitTrace) {
   auto widgetButton = state.clusterWidgetButton.get();
   auto excludeButton = state.clusterExcludeButton.get();
   const bool membershipKnown = trayFrame != nullptr;
+  std::vector<void*> seenAbis;
+  seenAbis.reserve(static_cast<size_t>(count));
   for (int i = 0; i < count; ++i) {
     FrameworkElement child{nullptr};
     try {
@@ -10157,10 +10200,12 @@ void DriveClusterChildren(TaskbarState& state, bool emitTrace) {
     }
     double actualNow = 0.0;
     double actualTop = 0.0;
+    double childW = 0.0;
     try {
       const auto actual = child.ActualOffset();
       actualNow = static_cast<double>(actual.x);
       actualTop = static_cast<double>(actual.y);
+      childW = static_cast<double>(child.ActualWidth());
     } catch (...) {
       continue;
     }
@@ -10174,20 +10219,78 @@ void DriveClusterChildren(TaskbarState& state, bool emitTrace) {
     }
     auto v = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(child);
     if (!v) continue;
+    void* abi = winrt::get_abi(child);
+    seenAbis.push_back(abi);
+    auto it = state.clusterChildTracks.find(abi);
+    const bool hadPrev = (it != state.clusterChildTracks.end());
+    const bool actualXChanged = hadPrev && std::abs(actualNow - it->second.lastActualX) > 0.5;
+    auto& track = state.clusterChildTracks[abi];
+    track.lastActualX = actualNow;
+
     const auto cur = v.Offset();
     const float targetX = static_cast<float>(actualNow);
+    const bool isRecycledOffscreen = (cur.x < -1000.0f || cur.y < -1000.0f);
+    const bool needOffsetSnap =
+        hadPrev && !isRecycledOffscreen &&
+        (actualXChanged || std::abs(cur.x - targetX) > 0.5f);
     try {
-      v.StopAnimation(L"Offset");
-      if (auto ia = v.ImplicitAnimations()) {
-        if (ia.HasKey(L"Offset")) {
-          ia.Remove(L"Offset");
+      // Do not strip or stop Offset animations on a brand-new or recycled-offscreen button
+      // (ItemsRepeater parks recycled buttons at (-10048, -10034)): letting the shell run its
+      // own realization/entrance transition prevents snapping an unloaded DefaultIcon square
+      // onto y=0. Once on-screen, remove ImplicitAnimations["Offset"] so future shifts stay
+      // locked to RootGrid with zero 333 ms shell lag.
+      if (hadPrev && !isRecycledOffscreen) {
+        if (auto ia = v.ImplicitAnimations()) {
+          if (ia.HasKey(L"Offset")) {
+            ia.Remove(L"Offset");
+          }
         }
       }
-      // Always write targetX after StopAnimation: stopping a running implicit animation freezes the
-      // visual at its mid-flight position even if cur.x (base value read above) already matched.
-      v.Offset({targetX, cur.y, cur.z});
+      if (needOffsetSnap) {
+        // Always write targetX after StopAnimation when X shifted: stopping a running implicit
+        // animation freezes the visual at its mid-flight position even if cur.x already matched.
+        v.StopAnimation(L"Offset");
+        v.Offset({targetX, cur.y, cur.z});
+      }
+      const double childLeftInRoot = actualNow + rootShift;
+      const double childRightInRoot = childLeftInRoot + childW;
+      const double overflowLeft = clusterLeft - childLeftInRoot;
+      const double overflowRight = childRightInRoot - clusterRight;
+      if (overflowLeft > 0.5 || overflowRight > 0.5) {
+        if (!track.clipped) {
+          track.savedClip = v.Clip();
+          track.clipped = true;
+        }
+        const double vW = v.Size().x > 0.5f ? static_cast<double>(v.Size().x) : childW;
+        const float leftInset = static_cast<float>(std::clamp(overflowLeft, 0.0, vW));
+        const float rightInset = static_cast<float>(std::clamp(overflowRight, 0.0, vW));
+        v.Clip(v.Compositor().CreateInsetClip(leftInset, 0.0f, rightInset, 0.0f));
+      } else if (track.clipped) {
+        v.Clip(track.savedClip);
+        track.savedClip = nullptr;
+        track.clipped = false;
+      }
     } catch (...) {
       // Visual may have been disconnected mid-pass.
+    }
+    if (!hadPrev && g_layoutTraceEnabled) {
+      std::wstring className;
+      double defaultIconW = -1.0;
+      try {
+        className = std::wstring(winrt::get_class_name(child));
+        if (auto defIcon = FindChildByName(child, L"DefaultIcon")) {
+          defaultIconW = static_cast<double>(defIcon.ActualWidth());
+        }
+      } catch (...) {
+      }
+      wchar_t row[320];
+      swprintf_s(row,
+                 L"rig-child-new: seg=%d cls=%s actual=(%.2f,%.2f) cur=(%.2f,%.2f) snap=%d "
+                 L"childR=%.2f clusterR=%.2f clip=%d defIconW=%.2f",
+                 state.rigSegId, className.c_str(), actualNow, actualTop,
+                 static_cast<double>(cur.x), static_cast<double>(cur.y), needOffsetSnap ? 1 : 0,
+                 actualNow + rootShift + childW, clusterRight, track.clipped ? 1 : 0, defaultIconW);
+      AppendTextTrace(row);
     }
     if (emitTrace && g_layoutTraceEnabled && name != L"LaunchListButton" &&
         name != L"TaskListButton") {
@@ -10201,6 +10304,13 @@ void DriveClusterChildren(TaskbarState& state, bool emitTrace) {
                  state.rigSegId, className.c_str(), actualNow, static_cast<double>(cur.x),
                  actualNow, actualNow);
       AppendTextTrace(row);
+    }
+  }
+  for (auto it = state.clusterChildTracks.begin(); it != state.clusterChildTracks.end();) {
+    if (std::find(seenAbis.begin(), seenAbis.end(), it->first) == seenAbis.end()) {
+      it = state.clusterChildTracks.erase(it);
+    } else {
+      ++it;
     }
   }
 }
@@ -10377,7 +10487,7 @@ bool WriteHorizontalCarriers(TaskbarState& state, RigSample const& r, bool emitT
 
   const double layoutNow = LayoutLeftInRoot(startButton, root);
   const double rootShift = clusterLeft - layoutNow;
-  DriveClusterChildren(state, emitTrace);
+  DriveClusterChildren(state, clusterLeft, clusterRight, rootShift, emitTrace);
   const double pillLocalOffset = pl - rootShift;
   g_probeRootShift.store(rootShift);
   g_probeClusterLeft.store(clusterLeft);
@@ -14981,6 +15091,7 @@ void CleanupXamlBindingsOnUiThread() {
   UnbindTraySizeHandlers();
   UnbindTrayFrameCentered();
   for (auto& entry : g_taskbarStates) {
+    ClearClusterChildClips(entry.second);
     RestoreTaskbarHitRegion(entry.second.hitRgnHwnd, &entry.second);
   }
   if (g_uiTaskbarHwnd && IsWindow(g_uiTaskbarHwnd)) {
