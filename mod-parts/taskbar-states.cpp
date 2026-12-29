@@ -1,40 +1,19 @@
-// Card 48: the one state machine for the dock's horizontal animation.
-//
-// There is exactly one clock: the pill's geometry animation (the numbers in `rigFrom*` / `rigTo*` /
-// `rigStartMs` / `rigDurMs`, evaluated by DriveRigFrame in win-dock-mod.cpp). The pill, the widget
-// panel, the RootGrid and the tray grid are all written absolutely once per displayed frame from
-// that clock by the CompositionTarget::Rendering callback - the single writer. There are no
-// per-carrier keyframe animations and no legacy pill timeline left in this struct.
-//
-// `rigFrom*` is what was on screen when the current segment started, `rigTo*` is that segment's
-// model endpoint. While a segment runs, a newer model is only remembered in `rigPend*`; it starts
-// its own segment after the current one finishes (merge: a running segment is never restarted).
+// Single-clock dock state (Card 48): all horizontal carriers are driven from the pill's
+// rigFrom*/rigTo*/rigStartMs/rigDurMs timeline on CompositionTarget::Rendering.
 struct TaskbarState {
   std::chrono::steady_clock::time_point lastApplyStyleTime{};
-  struct Data {
-    int childrenCount;
-    int rightMostEdge;
-    unsigned int childrenWidth;
-  } lastTaskbarData{};
   unsigned int lastChildrenWidthTaskbar{0};
   unsigned int lastTrayFrameWidth{0};
   float lastTargetWidth{0};
-  float initOffsetX{-1};
   bool wasOverflowing{false};
-  float lastStartButtonXCalculated=0.0f;
-  double widgetDefaultStart{0.0};
-  double widgetDefaultStartKey{-1.0};
-  float lastStartButtonXActual=0.0f;
   float lastRootWidth{0.0f};
-  float lastTargetTaskFrameOffsetX{0.0f};
   float lastLeftMostEdgeTray{0};
   int lastRightMostEdgeTray{0};
-  // A dock width far from the one in effect must hold for a moment before it is applied (the shell
-  // briefly arranges the cluster across most of the taskbar while it rebuilds).
   double pendingDockWidth{0.0};
   std::chrono::steady_clock::time_point pendingDockSince{};
   int lastAppliedWidgetLeftmost{-1};
-  // The tray's host Translation (cancels the repeater's composition offset for pointer input).
+
+  // Tray host Translation & detached paint surface RenderTransform Y.
   winrt::weak_ref<FrameworkElement> translatedTrayHost;
   float nativeTrayTranslationX{0};
   float nativeTrayTranslationY{0};
@@ -42,32 +21,22 @@ struct TaskbarState {
   bool trayNativeCaptured{false};
   bool trayNativeStable{false};
   float appliedTrayTranslationX{0};
-  // The inset the tray's paint surface omits relative to its layout (positive dip), carried on the
-  // grid's RenderTransform Y.
   float trayPaintedInset{0};
-  float appliedTrayRenderShiftX{0};
-  bool hasTrayRenderShift{false};
   double lastMeasuredClusterWidth{0.0};
-  // Absolute (root space) model target of the widget, exported from ComputeDockLayout.
-  double widgetTargetAbs{0.0};
-  // R27 vertical carrier targets measured on the last ApplyStyle. LayoutUpdated / startup Rendering
-  // ticks re-assert only these Y values when the shell's first layout pushed a carrier off target.
+
+  // R27 vertical carrier targets measured on ApplyStyle.
   bool vAlignValid{false};
   double vAlignTargetRepeaterY{0.0};
   double vAlignTargetWidgetY{0.0};
   double vAlignTargetTrayGridY{0.0};
   double vAlignTargetTrayHostY{0.0};
 
-  // ---- the single clock (rig) -------------------------------------------------------------------
-  bool rigActive{false};      // a segment is on the Rendering clock right now
-  int rigSegId{0};            // monotonic segment id for the per-frame `rig:` trace
+  // Single clock (rig) state.
+  bool rigActive{false};
+  int rigSegId{0};
   int64_t rigStartMs{0};
-  // Set when a segment is armed at apply time; the first rendered frame stamps rigStartMs so the
-  // 250 ms travel always starts on a displayed frame (rawP = 0) instead of at the apply timestamp.
   bool rigStartPending{false};
   int64_t rigDurMs{0};
-  // Start values (what was on screen when the segment began) and endpoint values (this segment's
-  // model), all interpolated on the same cubic-bezier(0.16,1,0.30,1) by DriveRigFrame.
   double rigFromLeft{0.0}, rigToLeft{0.0};
   double rigFromWidth{0.0}, rigToWidth{0.0};
   double rigFromPadding{0.0}, rigToPadding{0.0};
@@ -78,20 +47,16 @@ struct TaskbarState {
   double rigFromTrayWidth{0.0}, rigToTrayWidth{0.0};
   bool rigToWidgetLeftmost{false};
   bool rigToWidgetPresent{false};
-  // Newest model that arrived while a segment runs (merge: applied after the segment lands).
   bool rigPending{false};
   double rigPendLeft{0.0}, rigPendWidth{0.0}, rigPendPadding{0.0}, rigPendWidgetWidth{0.0};
   double rigPendWidgetGap{0.0}, rigPendClusterWidth{0.0}, rigPendClusterGap{0.0}, rigPendTrayWidth{0.0};
   bool rigPendWidgetLeftmost{false};
   bool rigPendWidgetPresent{false};
-  // Hover guard counters: applies that hit a running segment (hold, never restart) and applies that
-  // were inside the dead zone (<1 dip) and wrote nothing.
   int rigHoldApplies{0};
   int rigSkipApplies{0};
-  // Last RenderingTime timestamp passed to DriveRigFrame for the active segment, so a synchronous
-  // LayoutUpdated pass in the same frame evaluates the clock at the exact same instant.
   int64_t rigLastRenderMs{0};
-  // Elements the rig writes. Captured before the first segment is armed.
+
+  // Weak references to live XAML elements driven by the rig.
   winrt::weak_ref<FrameworkElement> traceStartButton;
   winrt::weak_ref<FrameworkElement> traceRoot;
   winrt::weak_ref<FrameworkElement> traceWidgetPanel;
@@ -102,42 +67,35 @@ struct TaskbarState {
   winrt::weak_ref<FrameworkElement> slideTrayFrame;
   winrt::weak_ref<FrameworkElement> slideTrayHost;
   winrt::weak_ref<FrameworkElement> slideTrayGrid;
-  // Cluster membership for the per-child takeover (card 69), captured on every apply so the takeover
-  // drives the same children the width measurement counted (IsClusterContentChild): the widget
-  // button, the tray frame (its repeater host is excluded by containment) and the start button when
-  // the shell gave it a section of its own.
   winrt::weak_ref<FrameworkElement> clusterWidgetButton;
   winrt::weak_ref<FrameworkElement> clusterTrayFrame;
   winrt::weak_ref<FrameworkElement> clusterExcludeButton;
+
+  // Per-child horizontal tracking & overflow clip (preserves entrance animations and R22).
   struct ClusterChildTrack {
     double lastActualX{0.0};
     bool clipped{false};
     winrt::Windows::UI::Composition::CompositionClip savedClip{nullptr};
   };
   std::unordered_map<void*, ClusterChildTrack> clusterChildTracks;
-  float repeaterNativeX{0.0f};
-  bool repeaterNativeCaptured{false};
-  // The fill's compositor objects are reused for the whole session (see win-dock-mod.cpp).
+
+  // Styling generation cache: skip redundant XAML/Compositor writes on unchanged elements.
+  std::unordered_map<void*, uint64_t> styledElementGen;
+  std::unordered_map<void*, bool> dividerAttached;
+  uint64_t acrylicAppliedGen{0};
+
+  // Reused pill compositor objects.
   winrt::Windows::UI::Composition::CompositionRoundedRectangleGeometry pillGeometry{nullptr};
   winrt::Windows::UI::Composition::CompositionRoundedRectangleGeometry pillBorderGeometry{nullptr};
   winrt::Windows::UI::Composition::ShapeVisual pillShapeVisual{nullptr};
   float pillCornerRadius{-1.0f};
   float pillBorderThickness{-1.0f};
-  // Taskbar hit-test window region matching the drawn pill (cleared on full-width/overflow/unload).
+
+  // Taskbar hit-test window region matching the drawn pill.
   HWND hitRgnHwnd{nullptr};
   bool hitRgnApplied{false};
   RECT hitRgnRect{};
   int hitRgnDiam{0};
   double pillLocalTopDip{0.0};
-  // Layout trace diagnostic (only while %TEMP%\windock-layout-trace exists).
-  double traceClusterTailLayoutRight{0.0};
-  double traceClusterTailPaintRight{0.0};
-  double traceMeasuredClusterWidth{0.0};
-  double traceModelDockWidth{0.0};
-  double traceChevronLeft{0.0};
-  double tracePillLeft{0.0};
-  double tracePillRight{0.0};
-  winrt::weak_ref<FrameworkElement> traceWidget;
-  double traceWidgetTargetX{0.0};
 };
 static std::unordered_map<std::wstring, TaskbarState> g_taskbarStates;

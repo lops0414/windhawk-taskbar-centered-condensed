@@ -30,4 +30,5 @@ struct {
   double userDefinedAppsDividerThickness;
   float userDefinedAppsDividerVerticalScale{0.7};
   bool userDefinedDividerLeftAligned=false;
+  uint64_t settingsGeneration{0};
 } g_settings;

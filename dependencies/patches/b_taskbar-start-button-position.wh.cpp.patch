@@ -453,10 +453,10 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  }
  
  // The alignment above is read while the context menu coroutine resumes (after
-@@ -1176,103 +1237,9 @@
-                TrayUI__OnDPIChanged_WithoutArgs_Original(pThis);
-                g_invalidateDimensions = true;
-             }
+@@ -1185,103 +1246,9 @@
+   g_invalidateDimensions = true;
+ }
+ 
 -bool HookTaskbarDllSymbolsStartButtonPosition() {
 -    HMODULE module =
 -        LoadLibraryEx(L"taskbar.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -560,7 +560,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
          {
              {LR"(const CTaskBand::`vftable'{for `ITaskListWndSite'})"},
              &CTaskBand_ITaskListWndSite_vftable,
-@@ -1298,8 +1265,33 @@
+@@ -1307,8 +1274,33 @@
              &std__Ref_count_base__Decref_Original,
          },
      };
@@ -595,7 +595,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  }
  
  using TaskbarTelemetry_StartItemEntranceAnimation_t = void(WINAPI*)(const bool&);
-@@ -1337,26 +1329,35 @@
+@@ -1346,26 +1338,35 @@
    ApplySettingsDebounced(300);
    return;
  }
@@ -646,7 +646,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
          },
          {
              {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskbarFrame,struct winrt::Taskbar::ITaskbarFrame>::get_Alignment(int *))"},
-@@ -1376,16 +1377,42 @@
+@@ -1385,16 +1386,42 @@
          },
      };
  
@@ -695,7 +695,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  }
  
  void HandleLoadedModuleIfTaskbarView(HMODULE module, LPCWSTR lpLibFileName) {
-@@ -1393,15 +1420,14 @@
+@@ -1402,15 +1429,14 @@
          !g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) {
          Wh_Log(L"Loaded %s", lpLibFileName);
  
@@ -713,7 +713,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
                                     HANDLE hFile,
                                     DWORD dwFlags) {
      HMODULE module = LoadLibraryExW_Original(lpLibFileName, hFile, dwFlags);
-@@ -1534,7 +1560,12 @@
+@@ -1543,7 +1569,12 @@
  
      return rect.bottom - rect.top > rect.right - rect.left;
  }
@@ -727,7 +727,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  using DwmSetWindowAttribute_t = decltype(&DwmSetWindowAttribute);
  DwmSetWindowAttribute_t DwmSetWindowAttribute_Original;
  HRESULT WINAPI DwmSetWindowAttribute_Hook(HWND hwnd,
-@@ -1552,22 +1583,32 @@
+@@ -1561,22 +1592,32 @@
  
      BOOL cloak = *(BOOL*)pvAttribute;
  
@@ -764,7 +764,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      } else {
          return original();
      }
-@@ -1579,6 +1620,12 @@
+@@ -1588,6 +1629,12 @@
      };
      GetMonitorInfo(monitor, &monitorInfo);
  
@@ -777,7 +777,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      RECT targetRect;
      if (!GetWindowRect(hwnd, &targetRect)) {
          return original();
-@@ -1588,7 +1635,9 @@
+@@ -1597,7 +1644,9 @@
      int y = targetRect.top;
      int cx = targetRect.right - targetRect.left;
      int cy = targetRect.bottom - targetRect.top;
@@ -788,7 +788,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      if (target == DwmTarget::SearchHost) {
          // Only change the position along the taskbar: x, or y with a vertical
          // taskbar.
-@@ -1647,6 +1696,36 @@
+@@ -1656,6 +1705,36 @@
                 pos, newPos);
  
          pos = newPos;
@@ -825,7 +825,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      }
  
      // Move a window that's being shown before uncloaking it, and one that's
-@@ -2162,9 +2241,12 @@
+@@ -2171,9 +2250,12 @@
  void LoadSettingsStartButtonPosition() {
      g_settings_startbuttonposition.otherSystemButtonsOnTheLeft =
          Wh_GetIntSetting(L"otherSystemButtonsOnTheLeft");
@@ -839,7 +839,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
  }
  
  BOOL Wh_ModInitStartButtonPosition() {
-@@ -2222,21 +2304,25 @@
+@@ -2231,21 +2313,25 @@
          Wh_Log(L"HookTwinuiPcshellSymbols failed");
      }
  
@@ -879,7 +879,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
      }
  
      HMODULE dwmapiModule =
-@@ -2264,10 +2350,63 @@
+@@ -2273,10 +2359,63 @@
                  if (!g_taskbarViewDllLoadedStartButtonPosition.exchange(true)) {
                      Wh_Log(L"Got Taskbar.View.dll");
  
@@ -944,7 +944,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
              }
          }
  
-@@ -2289,11 +2428,14 @@
+@@ -2298,11 +2437,14 @@
      
  
      g_unloading = true;
@@ -962,7 +962,7 @@ diff --git a/dependencies/modified-dependencies/b_taskbar-start-button-position.
          }
      } else if (g_target == Target::StartMenuExperienceHost) {
          HWND hCoreWnd = StartMenuUI::GetCoreWnd();
-@@ -2306,16 +2448,12 @@
+@@ -2315,16 +2457,12 @@
  }
  
  void Wh_ModUninitStartButtonPosition() {
