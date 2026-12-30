@@ -415,9 +415,13 @@ struct TaskbarState {
   struct ClusterChildTrack {
     double lastActualX{0.0};
     bool clipped{false};
+    winrt::weak_ref<FrameworkElement> element;
     winrt::Windows::UI::Composition::CompositionClip savedClip{nullptr};
+    void* ownedClipAbi{nullptr};
   };
   std::unordered_map<void*, ClusterChildTrack> clusterChildTracks;
+  std::unordered_map<void*, bool> ownedClipAbis;
+  bool hasClippedClusterChild{false};
 
   // Styling generation cache: skip redundant XAML/Compositor writes on unchanged elements.
   std::unordered_map<void*, uint64_t> styledElementGen;
@@ -9628,31 +9632,59 @@ void ReassertVerticalCarriers(TaskbarState& state, PCWSTR source);
 void ReassertHorizontalCarriersOnLayoutPass(TaskbarState& state, std::wstring const& monitorName,
                                             PCWSTR source);
 
-void ClearClusterChildClips(TaskbarState& state) {
-  auto repeater = state.slideRepeater.get();
-  if (!repeater || state.clusterChildTracks.empty()) return;
-  int count = 0;
-  try {
-    count = Media::VisualTreeHelper::GetChildrenCount(repeater);
-  } catch (...) {
+void RestoreTrackedChildClip(TaskbarState& state, FrameworkElement const& child,
+                             TaskbarState::ClusterChildTrack& track) {
+  if (track.ownedClipAbi) {
+    state.ownedClipAbis.erase(track.ownedClipAbi);
+    track.ownedClipAbi = nullptr;
+  }
+  if (!track.clipped) {
+    track.savedClip = nullptr;
     return;
   }
-  for (int i = 0; i < count; ++i) {
+  if (child) {
     try {
-      auto child = Media::VisualTreeHelper::GetChild(repeater, i).try_as<FrameworkElement>();
-      if (!child) continue;
-      auto it = state.clusterChildTracks.find(winrt::get_abi(child));
-      if (it != state.clusterChildTracks.end() && it->second.clipped) {
-        if (auto v = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(
-                child)) {
-          v.Clip(it->second.savedClip);
-        }
-        it->second.savedClip = nullptr;
-        it->second.clipped = false;
+      if (auto v = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(
+              child)) {
+        v.Clip(track.savedClip);
       }
     } catch (...) {
     }
   }
+  track.savedClip = nullptr;
+  track.clipped = false;
+}
+
+void ClearClusterChildClips(TaskbarState& state) {
+  for (auto& [abi, track] : state.clusterChildTracks) {
+    if (track.clipped || track.ownedClipAbi) {
+      RestoreTrackedChildClip(state, track.element.get(), track);
+    }
+  }
+  if (auto repeater = state.slideRepeater.get()) {
+    int count = 0;
+    try {
+      count = Media::VisualTreeHelper::GetChildrenCount(repeater);
+    } catch (...) {
+      count = 0;
+    }
+    for (int i = 0; i < count; ++i) {
+      try {
+        auto child = Media::VisualTreeHelper::GetChild(repeater, i).try_as<FrameworkElement>();
+        if (!child) continue;
+        if (auto v = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(
+                child)) {
+          if (auto cur = v.Clip(); cur && state.ownedClipAbis.contains(winrt::get_abi(cur))) {
+            state.ownedClipAbis.erase(winrt::get_abi(cur));
+            v.Clip(nullptr);
+          }
+        }
+      } catch (...) {
+      }
+    }
+  }
+  state.ownedClipAbis.clear();
+  state.hasClippedClusterChild = false;
 }
 
 void DriveClusterChildren(TaskbarState& state, double clusterLeft, double clusterRight,
@@ -9671,6 +9703,7 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double cluste
   const bool membershipKnown = trayFrame != nullptr;
   std::vector<void*> seenAbis;
   seenAbis.reserve(static_cast<size_t>(count));
+  bool anyClipped = false;
 
   for (int i = 0; i < count; ++i) {
     FrameworkElement child{nullptr};
@@ -9687,12 +9720,33 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double cluste
     } catch (...) {
       continue;
     }
-    if (membershipKnown) {
-      if (!IsClusterContentChild(child, actualNow, actualTop, widgetButton, trayFrame,
-                                 excludeButton)) {
-        continue;
+    const bool isContent =
+        membershipKnown
+            ? IsClusterContentChild(child, actualNow, actualTop, widgetButton, trayFrame,
+                                    excludeButton)
+            : (name == L"LaunchListButton" || name == L"TaskListButton");
+    if (!isContent) {
+      // Never leave a mod-applied InsetClip on a recycled/offscreen or excluded button:
+      // ItemsRepeater reuses recycled TaskListButtons for newly opened apps, so any leaked
+      // clip would permanently slice the next app's icon in half.
+      void* abiSkip = winrt::get_abi(child);
+      if (auto itSkip = state.clusterChildTracks.find(abiSkip);
+          itSkip != state.clusterChildTracks.end()) {
+        RestoreTrackedChildClip(state, child, itSkip->second);
+      } else if (!state.ownedClipAbis.empty()) {
+        try {
+          if (auto vSkip =
+                  winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(
+                      child)) {
+            if (auto cur = vSkip.Clip();
+                cur && state.ownedClipAbis.contains(winrt::get_abi(cur))) {
+              state.ownedClipAbis.erase(winrt::get_abi(cur));
+              vSkip.Clip(nullptr);
+            }
+          }
+        } catch (...) {
+        }
       }
-    } else if (name != L"LaunchListButton" && name != L"TaskListButton") {
       continue;
     }
     auto v = winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview::GetElementVisual(child);
@@ -9705,6 +9759,7 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double cluste
     const bool actualXChanged = hadPrev && std::abs(actualNow - it->second.lastActualX) > 0.5;
     auto& track = state.clusterChildTracks[abi];
     track.lastActualX = actualNow;
+    track.element = winrt::make_weak(child);
 
     const auto cur = v.Offset();
     const float targetX = static_cast<float>(actualNow);
@@ -9727,17 +9782,35 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double cluste
       const double overflowRight = childRightInRoot - clusterRight;
       if (overflowLeft > 0.5 || overflowRight > 0.5) {
         if (!track.clipped) {
-          track.savedClip = v.Clip();
+          auto existing = v.Clip();
+          if (existing && state.ownedClipAbis.contains(winrt::get_abi(existing))) {
+            track.savedClip = nullptr;
+          } else {
+            track.savedClip = existing;
+          }
           track.clipped = true;
         }
+        if (track.ownedClipAbi) {
+          state.ownedClipAbis.erase(track.ownedClipAbi);
+          track.ownedClipAbi = nullptr;
+        }
         const double vW = v.Size().x > 0.5f ? static_cast<double>(v.Size().x) : childW;
-        v.Clip(v.Compositor().CreateInsetClip(
+        auto newClip = v.Compositor().CreateInsetClip(
             static_cast<float>(std::clamp(overflowLeft, 0.0, vW)), 0.0f,
-            static_cast<float>(std::clamp(overflowRight, 0.0, vW)), 0.0f));
+            static_cast<float>(std::clamp(overflowRight, 0.0, vW)), 0.0f);
+        void* clipAbi = winrt::get_abi(newClip);
+        state.ownedClipAbis.emplace(clipAbi, true);
+        track.ownedClipAbi = clipAbi;
+        v.Clip(newClip);
+        anyClipped = true;
       } else if (track.clipped) {
-        v.Clip(track.savedClip);
-        track.savedClip = nullptr;
-        track.clipped = false;
+        RestoreTrackedChildClip(state, child, track);
+      } else if (!state.ownedClipAbis.empty()) {
+        if (auto curClip = v.Clip();
+            curClip && state.ownedClipAbis.contains(winrt::get_abi(curClip))) {
+          state.ownedClipAbis.erase(winrt::get_abi(curClip));
+          v.Clip(nullptr);
+        }
       }
     } catch (...) {
     }
@@ -9777,11 +9850,13 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double cluste
 
   for (auto it = state.clusterChildTracks.begin(); it != state.clusterChildTracks.end();) {
     if (std::find(seenAbis.begin(), seenAbis.end(), it->first) == seenAbis.end()) {
+      RestoreTrackedChildClip(state, it->second.element.get(), it->second);
       it = state.clusterChildTracks.erase(it);
     } else {
       ++it;
     }
   }
+  state.hasClippedClusterChild = anyClipped;
 }
 
 void ScheduleImmediateLayoutApply(std::wstring const& monitorName) {
@@ -10073,7 +10148,7 @@ void ReassertHorizontalCarriersOnLayoutPass(TaskbarState& state, std::wstring co
   const double targetTrayW = state.rigPending ? state.rigPendTrayWidth : state.rigToTrayWidth;
   const bool trayWidthChanged = liveTrayW > 1.0 && std::abs(liveTrayW - targetTrayW) >= 0.5;
 
-  if (clusterShifted || trayShifted) {
+  if (clusterShifted || trayShifted || state.hasClippedClusterChild) {
     WriteHorizontalCarriers(state, r, false, evalMs);
     if (g_layoutTraceEnabled) {
       wchar_t row[288];
@@ -11049,6 +11124,11 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
   // Fast steady-state gate: zero redundant compositor / layout writes.
   if (!forcedByDiagnostic && !g_invalidateDimensions && !g_unloading && modelUnchanged &&
       visualsHold) {
+    if (state.hasClippedClusterChild || !state.ownedClipAbis.empty()) {
+      const double curRootShift =
+          rootGridVis ? static_cast<double>(rootGridVis.Offset().x) : (nextSec.clusterLeft - layoutAtGate);
+      DriveClusterChildren(state, nextSec.clusterLeft, nextSec.clusterRight, curRootShift, false);
+    }
     ReassertVerticalCarriers(state, L"gate-early");
     if (el.bgFillChild) {
       state.pillLocalTopDip =
@@ -11241,6 +11321,10 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
         EnsureRenderTicker();
       } else {
         ++state.rigSkipApplies;
+        if (state.hasClippedClusterChild || !state.ownedClipAbis.empty()) {
+          DriveClusterChildren(state, nextSec.clusterLeft, nextSec.clusterRight,
+                               static_cast<double>(rootGridVis.Offset().x), false);
+        }
       }
       if (utils::logging_enabled()) {
         wchar_t row[320];

@@ -75,9 +75,13 @@ struct TaskbarState {
   struct ClusterChildTrack {
     double lastActualX{0.0};
     bool clipped{false};
+    winrt::weak_ref<FrameworkElement> element;
     winrt::Windows::UI::Composition::CompositionClip savedClip{nullptr};
+    void* ownedClipAbi{nullptr};
   };
   std::unordered_map<void*, ClusterChildTrack> clusterChildTracks;
+  std::unordered_map<void*, bool> ownedClipAbis;
+  bool hasClippedClusterChild{false};
 
   // Styling generation cache: skip redundant XAML/Compositor writes on unchanged elements.
   std::unordered_map<void*, uint64_t> styledElementGen;
