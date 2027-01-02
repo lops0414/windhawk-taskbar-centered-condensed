@@ -411,9 +411,14 @@ struct TaskbarState {
   winrt::weak_ref<FrameworkElement> clusterTrayFrame;
   winrt::weak_ref<FrameworkElement> clusterExcludeButton;
 
-  // Per-child horizontal tracking & overflow clip (preserves entrance animations and R22).
+  // Per-child horizontal tracking & overflow clip (preserves entrance/exit animations and R22).
   struct ClusterChildTrack {
     double lastActualX{0.0};
+    double lastScreenX{0.0};
+    bool settledLive{false};
+    bool exiting{false};
+    double exitScreenX{0.0};
+    int64_t exitStartMs{0};
     bool clipped{false};
     winrt::weak_ref<FrameworkElement> element;
     winrt::Windows::UI::Composition::CompositionClip savedClip{nullptr};
@@ -8892,10 +8897,22 @@ void JoinFlyoutServicesForUnload() {
 // ---------------------------------------------------------------------------
 // Zero-polling event-driven apply coalescer (0.0 Hz idle, replaces 62.5 Hz coro)
 // ---------------------------------------------------------------------------
+constexpr int64_t kExitDropHoldMs = 150;
 winrt::Windows::System::DispatcherQueueTimer g_coalesceTimer{nullptr};
 winrt::event_token g_coalesceTickToken{};
+winrt::Windows::System::DispatcherQueueTimer g_exitDropTimer{nullptr};
+winrt::event_token g_exitDropTickToken{};
 
 void StopCoalesceTimer() {
+  if (g_exitDropTimer) {
+    try {
+      g_exitDropTimer.Stop();
+      if (g_exitDropTickToken) g_exitDropTimer.Tick(g_exitDropTickToken);
+    } catch (...) {
+    }
+    g_exitDropTickToken = {};
+    g_exitDropTimer = nullptr;
+  }
   if (!g_coalesceTimer) return;
   try {
     g_coalesceTimer.Stop();
@@ -8905,6 +8922,38 @@ void StopCoalesceTimer() {
   g_coalesceTickToken = {};
   g_coalesceTimer = nullptr;
   AppendTextTrace(L"unload-clean: timer coalesce stopped and Tick detached");
+}
+
+extern std::atomic<bool> g_forceApplyOnce;
+
+void ScheduleExitDropFollowup(int64_t delayMs) {
+  if (g_unloading || g_backgroundWorkersTerminal.load()) return;
+  auto queue = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+  if (!queue) return;
+  if (!g_exitDropTimer) {
+    g_exitDropTimer = queue.CreateTimer();
+    g_exitDropTimer.IsRepeating(false);
+    g_exitDropTickToken = g_exitDropTimer.Tick(
+        [](winrt::Windows::System::DispatcherQueueTimer const&,
+           winrt::Windows::Foundation::IInspectable const&) {
+          if (!g_unloading && !g_backgroundWorkersTerminal.load()) {
+            g_forceApplyOnce = true;
+            ApplySettingsFromTaskbarThread();
+          }
+        });
+  }
+  g_exitDropTimer.Stop();
+  g_exitDropTimer.Interval(std::chrono::milliseconds(delayMs));
+  g_exitDropTimer.Start();
+}
+
+bool HasActiveExitDrop(TaskbarState const& state, int64_t nowMs) {
+  for (const auto& [abi, track] : state.clusterChildTracks) {
+    if (track.exiting && track.exitStartMs > 0 && (nowMs - track.exitStartMs) < kExitDropHoldMs) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void ApplySettingsFromTaskbarThreadIfRequired() {
@@ -9168,6 +9217,22 @@ bool IsClusterContentChild(FrameworkElement child, double paintLeft, double pain
   }
 }
 
+bool IsExitingTaskListButton(FrameworkElement const& child) {
+  if (!child) return false;
+  try {
+    auto iconPanel = FindChildByName(child, L"IconPanel");
+    if (!iconPanel) {
+      iconPanel = FindChildByClassName(child, L"Taskbar.TaskListLabeledButtonPanel");
+    }
+    if (!iconPanel) return false;
+    if (auto icon = FindChildByName(iconPanel, L"Icon")) {
+      return icon.Translation().y > 1.0f;
+    }
+  } catch (...) {
+  }
+  return false;
+}
+
 // Single-pass repeater scan & generation-cached styling (replaces 5 separate walks).
 struct RepeaterScanResult {
   FrameworkElement widgetElement{nullptr};
@@ -9219,6 +9284,16 @@ RepeaterScanResult ScanAndStyleRepeaterChildren(FrameworkElement const& repeater
     }
     if (trayInRepeater && trayFrame && IsDescendantOf(trayFrame, child)) {
       continue;
+    }
+    if (className == L"Taskbar.TaskListButton") {
+      const auto trackIt = state.clusterChildTracks.find(winrt::get_abi(child));
+      const bool trackedExiting =
+          (trackIt != state.clusterChildTracks.end()) &&
+          (trackIt->second.exiting ||
+           (trackIt->second.settledLive && IsExitingTaskListButton(child)));
+      if (trackedExiting) {
+        continue;  // Closing button plays its downward exit drop in place; exclude from live span.
+      }
     }
     const double actualW = static_cast<double>(child.ActualWidth());
     if (actualW <= 0.0) continue;
@@ -9938,6 +10013,29 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double cluste
   seenAbis.reserve(static_cast<size_t>(count));
   bool anyClipped = false;
 
+  struct ChildSnap {
+    FrameworkElement child{nullptr};
+    winrt::Windows::UI::Composition::Visual visual{nullptr};
+    void* abi{nullptr};
+    std::wstring name;
+    double actualX{0.0};
+    double actualTop{0.0};
+    double width{0.0};
+    winrt::Windows::Foundation::Numerics::float3 curOffset{};
+    bool isRecycledOffscreen{false};
+    bool isTaskListBtn{false};
+    bool hadPrev{false};
+    bool prevSettledLive{false};
+    bool prevExiting{false};
+    bool actualXChanged{false};
+    bool iconDropped{false};
+    bool overlapsAnyLive{false};
+    bool overlapsShiftedLive{false};
+    bool isExiting{false};
+  };
+  std::vector<ChildSnap> snaps;
+  snaps.reserve(static_cast<size_t>(count));
+
   for (int i = 0; i < count; ++i) {
     FrameworkElement child{nullptr};
     double actualNow = 0.0, actualTop = 0.0, childW = 0.0;
@@ -9987,29 +10085,124 @@ void DriveClusterChildren(TaskbarState& state, double clusterLeft, double cluste
     void* abi = winrt::get_abi(child);
     seenAbis.push_back(abi);
 
-    auto it = state.clusterChildTracks.find(abi);
-    const bool hadPrev = (it != state.clusterChildTracks.end());
-    const bool actualXChanged = hadPrev && std::abs(actualNow - it->second.lastActualX) > 0.5;
-    auto& track = state.clusterChildTracks[abi];
-    track.lastActualX = actualNow;
+    ChildSnap snap;
+    snap.child = std::move(child);
+    snap.visual = std::move(v);
+    snap.abi = abi;
+    snap.name = std::move(name);
+    snap.actualX = actualNow;
+    snap.actualTop = actualTop;
+    snap.width = childW;
+    snap.curOffset = snap.visual.Offset();
+    snap.isRecycledOffscreen = (snap.curOffset.x < -1000.0f || snap.curOffset.y < -1000.0f);
+    snap.isTaskListBtn = (snap.name == L"TaskListButton");
+    if (auto it = state.clusterChildTracks.find(abi); it != state.clusterChildTracks.end()) {
+      snap.hadPrev = true;
+      snap.prevSettledLive = it->second.settledLive;
+      snap.prevExiting = it->second.exiting;
+      snap.actualXChanged = std::abs(actualNow - it->second.lastActualX) > 0.5;
+    }
+    snap.iconDropped = snap.isTaskListBtn && !snap.isRecycledOffscreen &&
+                       IsExitingTaskListButton(snap.child);
+    snaps.push_back(std::move(snap));
+  }
+
+  // Pass 2: detect closing TaskListButtons on frame 0 (before Icon.Translation.y even begins
+  // dropping). When Windows removes an app, ItemsRepeater immediately re-lays out the remaining
+  // live items (+24 dip right on centered taskbar) while leaving the closing TaskListButton in the
+  // visual tree at its stale pre-close ActualOffset.x, creating an immediate geometric overlap in
+  // repeater layout coordinates against the shifted neighbor.
+  for (size_t i = 0; i < snaps.size(); ++i) {
+    auto& s = snaps[i];
+    if (!s.isTaskListBtn || s.isRecycledOffscreen || !s.hadPrev) continue;
+    for (size_t j = 0; j < snaps.size(); ++j) {
+      if (i == j) continue;
+      const auto& o = snaps[j];
+      if (o.isRecycledOffscreen || o.prevExiting) continue;
+      const double overlap =
+          std::min(s.actualX + s.width, o.actualX + o.width) - std::max(s.actualX, o.actualX);
+      if (overlap > 1.0) {
+        s.overlapsAnyLive = true;
+        if (!o.isTaskListBtn || o.actualXChanged || !o.prevSettledLive) {
+          s.overlapsShiftedLive = true;
+        }
+      }
+    }
+    const bool stayExiting = s.prevExiting && (s.iconDropped || s.overlapsAnyLive);
+    const bool newlyExitingByOverlap = !s.actualXChanged && s.overlapsShiftedLive;
+    const bool newlyExitingByDrop = s.prevSettledLive && s.iconDropped;
+    s.isExiting = stayExiting || newlyExitingByOverlap || newlyExitingByDrop;
+  }
+
+  for (auto& s : snaps) {
+    auto& child = s.child;
+    auto& v = s.visual;
+    const double actualNow = s.actualX;
+    const double actualTop = s.actualTop;
+    const double childW = s.width;
+    const auto& name = s.name;
+    const bool hadPrev = s.hadPrev;
+    const bool actualXChanged = s.actualXChanged;
+    const auto cur = s.curOffset;
+    const bool isRecycledOffscreen = s.isRecycledOffscreen;
+    auto& track = state.clusterChildTracks[s.abi];
     track.element = winrt::make_weak(child);
 
-    const auto cur = v.Offset();
-    const float targetX = static_cast<float>(actualNow);
-    const bool isRecycledOffscreen = (cur.x < -1000.0f || cur.y < -1000.0f);
-    const bool needOffsetSnap =
-        hadPrev && !isRecycledOffscreen && (actualXChanged || std::abs(cur.x - targetX) > 0.5f);
+    double childLeftInRoot = actualNow + rootShift;
+    bool needOffsetSnap = false;
+
     try {
-      if (hadPrev && !isRecycledOffscreen) {
+      if (s.isExiting) {
+        // Pin the closing icon at its exact pre-close screen X while RootGrid shifts to absorb
+        // the shell's +24 dip live-item reflow, so it drops straight down in place like native
+        // Win11 instead of jumping -24 dip left onto its neighbor.
+        if (!track.exiting) {
+          track.exiting = true;
+          track.exitScreenX = track.lastScreenX;
+          track.exitStartMs = NowMs();
+          ScheduleExitDropFollowup(kExitDropHoldMs + 10);
+          if (g_layoutTraceEnabled) {
+            wchar_t row[256];
+            swprintf_s(row,
+                       L"rig-child-exit: seg=%d actual=%.2f exitScreenX=%.2f rootShift=%.2f "
+                       L"ovl=%d drop=%d",
+                       state.rigSegId, actualNow, track.exitScreenX, rootShift,
+                       s.overlapsShiftedLive ? 1 : 0, s.iconDropped ? 1 : 0);
+            AppendTextTrace(row);
+          }
+        }
+        const float exitLocalX = static_cast<float>(track.exitScreenX - rootShift);
         if (auto ia = v.ImplicitAnimations(); ia && ia.HasKey(L"Offset")) {
           ia.Remove(L"Offset");
         }
+        if (std::abs(cur.x - exitLocalX) > 0.25f) {
+          v.StopAnimation(L"Offset");
+          v.Offset({exitLocalX, cur.y, cur.z});
+        }
+        childLeftInRoot = track.exitScreenX;
+      } else {
+        track.exiting = false;
+        track.exitStartMs = 0;
+        track.lastActualX = actualNow;
+        track.lastScreenX = actualNow + rootShift;
+        if (isRecycledOffscreen) {
+          track.settledLive = false;
+        } else if (!s.iconDropped) {
+          track.settledLive = true;
+        }
+        const float targetX = static_cast<float>(actualNow);
+        needOffsetSnap =
+            hadPrev && !isRecycledOffscreen && (actualXChanged || std::abs(cur.x - targetX) > 0.5f);
+        if (hadPrev && !isRecycledOffscreen) {
+          if (auto ia = v.ImplicitAnimations(); ia && ia.HasKey(L"Offset")) {
+            ia.Remove(L"Offset");
+          }
+        }
+        if (needOffsetSnap) {
+          v.StopAnimation(L"Offset");
+          v.Offset({targetX, cur.y, cur.z});
+        }
       }
-      if (needOffsetSnap) {
-        v.StopAnimation(L"Offset");
-        v.Offset({targetX, cur.y, cur.z});
-      }
-      const double childLeftInRoot = actualNow + rootShift;
       const double childRightInRoot = childLeftInRoot + childW;
       const double overflowLeft = clusterLeft - childLeftInRoot;
       const double overflowRight = childRightInRoot - clusterRight;
@@ -11155,6 +11348,14 @@ bool ApplyStyle(FrameworkElement const& xamlRootContent, std::wstring monitorNam
   }
 
   double clusterWidthDbl = scan.clusterWidth;
+  if (!g_unloading && state.lastMeasuredClusterWidth > 10.0 &&
+      clusterWidthDbl + 0.5 < state.lastMeasuredClusterWidth &&
+      HasActiveExitDrop(state, NowMs())) {
+    // Hold dock width during the 150 ms downward exit drop so the closing icon drops straight
+    // down in place without neighboring icons sliding into it or the tray clipping its edge
+    // (matches native Windows 11 two-phase close choreography).
+    clusterWidthDbl = state.lastMeasuredClusterWidth;
+  }
   if (state.lastMeasuredClusterWidth > 10.0 &&
       std::abs(clusterWidthDbl - state.lastMeasuredClusterWidth) < kDockSizeHoldDip) {
     clusterWidthDbl = state.lastMeasuredClusterWidth;

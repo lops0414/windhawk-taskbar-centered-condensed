@@ -71,9 +71,14 @@ struct TaskbarState {
   winrt::weak_ref<FrameworkElement> clusterTrayFrame;
   winrt::weak_ref<FrameworkElement> clusterExcludeButton;
 
-  // Per-child horizontal tracking & overflow clip (preserves entrance animations and R22).
+  // Per-child horizontal tracking & overflow clip (preserves entrance/exit animations and R22).
   struct ClusterChildTrack {
     double lastActualX{0.0};
+    double lastScreenX{0.0};
+    bool settledLive{false};
+    bool exiting{false};
+    double exitScreenX{0.0};
+    int64_t exitStartMs{0};
     bool clipped{false};
     winrt::weak_ref<FrameworkElement> element;
     winrt::Windows::UI::Composition::CompositionClip savedClip{nullptr};
